@@ -6,9 +6,11 @@
 流程：
   1. 以桌面模式拉起冻结 exe（临时数据目录 + 握手文件 + stdin nonce）
   2. 鉴权验证：无 token 401 / nonce 一次性换 token / 错 nonce 拒绝
-  3. 假教师服务器（OpenAI 兼容，回显 prompt 以覆盖 PII 链路）
+  3. 假教师服务器（OpenAI 兼容，回显 prompt 以覆盖 PII 链路；
+     兼作裁判：识别评分 prompt 返回 rubric JSON，覆盖自评路径）
   4. 项目 → 导入 → 收集 → 复核 → 导出 → 产物校验（JSONL/manifest/PII）
-  5. POST /api/shutdown 优雅停机 → 进程退出验证
+  5. 评分门禁导出：阈值剔除 + 评分缓存复用（第二次导出零调用）
+  6. POST /api/shutdown 优雅停机 → 进程退出验证
 """
 from __future__ import annotations
 
@@ -49,6 +51,12 @@ def wait_until(fn, timeout=60.0, interval=0.2):
 # ── 假教师服务器（OpenAI 兼容；回显 prompt 便于 PII 验证）──
 
 class FakeTeacher(BaseHTTPRequestHandler):
+    """假教师（OpenAI 兼容）：普通 prompt 回显；评分 prompt 返回 rubric JSON。
+
+    裁判识别：用户消息含「评分标准」→ 按题目内容打分（含「第二题」→ 3 分，
+    其余 → 9 分），覆盖 auto 自评路径（未配置全局裁判 → 教师当裁判）。
+    """
+
     def log_message(self, *args) -> None:  # 静默
         pass
 
@@ -65,11 +73,18 @@ class FakeTeacher(BaseHTTPRequestHandler):
             if m.get("role") == "user":
                 text = m.get("content", "")
                 break
+        if "评分标准" in text:  # 裁判模式：返回严格 JSON 评分
+            mq = re.search(r"【题目】\n(.*?)\n\n【教师解答】", text, re.S)
+            q = mq.group(1) if mq else text
+            score = 3 if "第二题" in q else 9
+            content = json.dumps({"score": score, "reason": "e2e 裁判"})
+        else:
+            content = f"回答：{text}（教师模拟）"
         payload = {
             "id": "chatcmpl-fake",
             "object": "chat.completion",
             "choices": [{"index": 0, "message": {"role": "assistant",
-                        "content": f"回答：{text}（教师模拟）"}, "finish_reason": "stop"}],
+                        "content": content}, "finish_reason": "stop"}],
         }
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
@@ -219,6 +234,37 @@ def main() -> int:
         assert manifest["total_rows"] == 2
         assert manifest["gates"]["pii"]["policy_hits"].get("phone", 0) >= 1
         ok(f"manifest 校验通过（rows={manifest['total_rows']}）")
+
+        # 3b) 评分门禁导出（auto 自评：未配置全局裁判 → 教师模型当裁判）
+        # 阈值 7：含「第二题」的记录被判 3 分剔除，其余 9 分保留 → 1 行
+        job2 = c.post(f"{base}/api/projects/{pid}/exports", json={
+            "min_response_chars": 1, "pii_policy": "mask", "score_min": 7,
+        }).json()
+        jid2 = job2["id"]
+        wait_until(lambda: (lambda j: j if j["status"] != "running" else None)(
+            c.get(f"{base}/api/exports/{jid2}").json()), timeout=60)
+        job2 = c.get(f"{base}/api/exports/{jid2}").json()
+        assert job2["status"] == "completed" and job2["row_count"] == 1, job2
+        man2 = c.get(f"{base}/api/exports/{jid2}/files/manifest.json").json()
+        sc = man2["scoring"]
+        assert sc["enabled"] is True and sc["score_min"] == 7
+        assert sc["judge_source"] == "teacher" and sc["self_judging"] is True
+        assert sc["judged"] == 2 and sc["dropped"] == 1 and sc["failed"] == 0
+        ok("评分门禁：阈值剔除生效（auto 自评路径，judged=2 dropped=1）")
+
+        # 3c) 评分缓存复用：同裁判二次导出 → 零调用（judged=0，全命中缓存）
+        job3 = c.post(f"{base}/api/projects/{pid}/exports", json={
+            "min_response_chars": 1, "pii_policy": "mask", "score_min": 7,
+        }).json()
+        jid3 = job3["id"]
+        wait_until(lambda: (lambda j: j if j["status"] != "running" else None)(
+            c.get(f"{base}/api/exports/{jid3}").json()), timeout=60)
+        job3 = c.get(f"{base}/api/exports/{jid3}").json()
+        assert job3["status"] == "completed" and job3["row_count"] == 1, job3
+        man3 = c.get(f"{base}/api/exports/{jid3}/files/manifest.json").json()
+        sc3 = man3["scoring"]
+        assert sc3["judged"] == 0 and sc3["cache_hits"] == 2, sc3
+        ok("评分缓存复用：二次导出零裁判调用（cache_hits=2）")
 
         teacher.shutdown()
 
