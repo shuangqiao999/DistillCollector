@@ -13,12 +13,15 @@ import type {
   ProjectCreateInput,
   ProjectPatchInput,
   ProjectWithStats,
+  ProviderPreset,
   RecoveryInfo,
   RecordsPage,
   RecordDetail,
   ReviewMark,
   ReviewStats,
   SystemInfo,
+  TeacherSettings,
+  TeacherSettingsInput,
 } from "./types";
 
 export type SSEHandler = (type: string, data: ProgressEvent) => void;
@@ -135,6 +138,27 @@ export const api = {
   // 健康与系统信息
   health: () => fetch("/health").then((r) => r.json() as Promise<Health>),
   systemInfo: () => req<SystemInfo>("/system/info"),
+
+  // 设置 — 全局教师模型配置（参照 Memora 设置页：供应商预设 + 拉取模型）
+  listProviders: () =>
+    req<{ providers: ProviderPreset[] }>("/settings/providers").then(
+      (r) => r.providers,
+    ),
+  getTeacherSettings: () =>
+    req<{ settings: TeacherSettings }>("/settings/teacher").then(
+      (r) => r.settings,
+    ),
+  saveTeacherSettings: (input: TeacherSettingsInput) =>
+    req<{ settings: TeacherSettings }>("/settings/teacher", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }).then((r) => r.settings),
+  // 拉取模型列表：后端回退已存配置/Key；超时给足（远端服务可能慢）
+  fetchTeacherModels: (input: { base_url?: string; api_key?: string | null }) =>
+    req<{ models: string[] }>("/settings/teacher/fetch-models", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }, 30_000).then((r) => r.models),
 
   // 项目（设计书 §6.1）
   listProjects: () =>

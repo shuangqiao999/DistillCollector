@@ -84,6 +84,18 @@ class CollectionAttempt(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class AppSetting(SQLModel, table=True):
+    """应用级键值配置（key → value_json）。
+
+    当前唯一使用者：全局教师模型配置（key="teacher"，见 api/settings.py）。
+    API Key 不入本表——一律走 infra/secrets.py（keyring 优先）。
+    """
+
+    key: str = Field(primary_key=True)
+    value_json: str = "{}"
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
 class ExportJob(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)

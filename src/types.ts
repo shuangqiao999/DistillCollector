@@ -56,6 +56,33 @@ export interface ProjectCreateInput {
 
 export type ProjectPatchInput = Partial<ProjectCreateInput>;
 
+// ── 设置：全局教师模型配置（参照 Memora 设置页供应商预设）──
+
+export interface ProviderPreset {
+  slug: string;
+  name: string;
+  base_url: string;
+  needs_key: boolean;
+  is_local: boolean;
+  note: string;
+}
+
+export interface TeacherSettings {
+  provider: string;
+  base_url: string;
+  model: string;
+  models: string[]; // 最近一次拉取的模型列表缓存（新建项目下拉框用）
+  has_api_key: boolean;
+}
+
+export interface TeacherSettingsInput {
+  provider?: string;
+  base_url?: string;
+  model?: string;
+  api_key?: string | null; // null/掩码 = 不修改；"" = 清除
+  models?: string[] | null;
+}
+
 // ── 题集导入（设计书 §5/§6.2）──
 
 export interface ImportBatch {

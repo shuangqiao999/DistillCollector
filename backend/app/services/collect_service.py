@@ -373,7 +373,8 @@ def start_collection(
         ids = session.exec(stmt).all()
         if not ids:
             raise CollectServiceError(409, "没有待收集（pending）的记录")
-        api_key = secrets.get_api_key(project_id)
+        # 项目级 Key 优先；缺省回退全局教师 Key（设置页配置，跨项目复用）
+        api_key = secrets.get_api_key(project_id) or secrets.get_global_api_key()
         cancel_event = asyncio.Event()
         # 审查第 2 轮 M4：权威占位收敛为带锁原子操作（置于所有 DB/keyring
         # I/O 之后，最小化持锁时间）；前面的检查仅作快速路径。

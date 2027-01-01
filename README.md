@@ -18,6 +18,8 @@ Tauri 2 薄壳（src-tauri/）          FastAPI sidecar（backend/）
 ```
 
 - **前端**：React 19 + TypeScript + Vite + Tailwind v4 + Zustand + TanStack Query；SSE 进度用 fetch reader（带 Bearer 头）。
+  设置页内置供应商预设（DeepSeek/Kimi/智谱/百炼/硅基流动/火山/千帆/混元/OpenAI/Ollama/LM Studio/自定义），
+  一键拉取模型列表并缓存；新建项目可直接下拉选择模型，全局教师 Key 跨项目复用（项目级优先）。
 - **后端**：FastAPI + SQLModel + SQLite(WAL) + httpx；教师端点支持 OpenAI 兼容与 Ollama 原生。
 - **安全**：仅绑 127.0.0.1、随机端口、一次性 nonce 换 token、路径白名单、PII 脱敏（详见合规清单）。
 
@@ -46,7 +48,7 @@ npm run tauri dev
 ## 测试
 
 ```powershell
-# 后端单测（72+ 用例：解析/导入/收集/导出/鉴权/门禁）
+# 后端单测（100+ 用例：解析/导入/收集/导出/鉴权/门禁/设置）
 cd backend; ..\.venv\Scripts\python -m pytest -q
 
 # 前端类型检查 + 构建
@@ -71,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 
 ```text
 ├─ src-tauri/           # Tauri 壳：sidecar 生命周期/托盘/单实例/Job Object
-├─ src/                 # React 前端（pages: Projects/Import/Collect/Review/Export）
+├─ src/                 # React 前端（pages: Projects/Import/Collect/Review/Export/Settings）
 ├─ backend/             # FastAPI sidecar（api/domain/services/infra/models）
 │  ├─ build.spec        # PyInstaller onedir 配置
 │  └─ entry.py          # 冻结入口
@@ -83,5 +85,6 @@ powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 ## 数据与隐私
 
 - 全部数据仅存本机：`~/.distill-collector/`（data.db + uploads/ + exports/ + logs/ + secrets.json）。
-- 唯一对外网络调用：用户配置的教师模型端点。
+- 唯一对外网络调用：用户配置的教师模型端点（设置页「拉取模型列表」亦仅访问该端点）。
+- API Key（项目级/全局教师）优先存系统密钥库，降级本地文件；掩码展示、只写不读回。
 - 导出默认 PII 脱敏（手机号/邮箱/身份证/银行卡 → 占位符或整条剔除），统计写入 manifest。

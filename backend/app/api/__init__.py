@@ -29,7 +29,7 @@ from ..infra.db import get_engine
 from ..infra.tasks import runner
 from ..services.collect_service import recover_interrupted
 from ..services.import_service import recover_interrupted_batches
-from . import projects, system
+from . import projects, settings, system
 from .collect import CollectServiceError, router as collect_router
 from .exports import ExportServiceError, router as exports_router
 from .imports import ImportServiceError, router as imports_router
@@ -170,6 +170,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(projects.router)
+    app.include_router(settings.router)
     app.include_router(system.router)
     app.include_router(imports_router)
     app.include_router(collect_router)

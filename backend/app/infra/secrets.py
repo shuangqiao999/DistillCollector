@@ -16,6 +16,10 @@ logger = logging.getLogger("distill.secrets")
 
 SERVICE = "DistillCollector"
 
+# 全局教师模型 Key（设置页配置，跨项目复用；项目级 Key 优先）
+GLOBAL_USERNAME = "teacher-global"
+GLOBAL_FILE_KEY = "__global__"
+
 
 def _username(project_id: int) -> str:
     return f"project-{project_id}"
@@ -50,42 +54,70 @@ def _keyring():
         return None
 
 
-def set_api_key(project_id: int, key: str) -> None:
+def _set_entry(username: str, file_key: str, key: str) -> None:
     if not key:
-        delete_api_key(project_id)
+        _delete_entry(username, file_key)
         return
     kr = _keyring()
     if kr is not None:
         try:
-            kr.set_password(SERVICE, _username(project_id), key)
+            kr.set_password(SERVICE, username, key)
             return
         except Exception as e:
             logger.warning("keyring 写入失败，降级本地文件: %s", e)
     data = _load_file()
-    data[str(project_id)] = key
+    data[file_key] = key
     _save_file(data)
 
 
-def get_api_key(project_id: int) -> str | None:
+def _get_entry(username: str, file_key: str) -> str | None:
     kr = _keyring()
     if kr is not None:
         try:
-            v = kr.get_password(SERVICE, _username(project_id))
+            v = kr.get_password(SERVICE, username)
             if v:
                 return v
         except Exception:
             pass
-    return _load_file().get(str(project_id))
+    return _load_file().get(file_key)
 
 
-def delete_api_key(project_id: int) -> None:
+def _delete_entry(username: str, file_key: str) -> None:
     kr = _keyring()
     if kr is not None:
         try:
-            kr.delete_password(SERVICE, _username(project_id))
+            kr.delete_password(SERVICE, username)
         except Exception:
             pass
     data = _load_file()
-    if str(project_id) in data:
-        del data[str(project_id)]
+    if file_key in data:
+        del data[file_key]
         _save_file(data)
+
+
+def set_api_key(project_id: int, key: str) -> None:
+    _set_entry(_username(project_id), str(project_id), key)
+
+
+def get_api_key(project_id: int) -> str | None:
+    return _get_entry(_username(project_id), str(project_id))
+
+
+def delete_api_key(project_id: int) -> None:
+    _delete_entry(_username(project_id), str(project_id))
+
+
+# ── 全局教师模型 Key（设置页「教师模型配置」；收集管线在项目级 Key
+# 缺省时回退使用，见 collect_service.start_collection）──
+
+
+def set_global_api_key(key: str) -> None:
+    _set_entry(GLOBAL_USERNAME, GLOBAL_FILE_KEY, key)
+
+
+def get_global_api_key() -> str | None:
+    return _get_entry(GLOBAL_USERNAME, GLOBAL_FILE_KEY)
+
+
+def delete_global_api_key() -> None:
+    _delete_entry(GLOBAL_USERNAME, GLOBAL_FILE_KEY)

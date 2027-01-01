@@ -2,7 +2,7 @@ import { useState, type ChangeEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useUIStore } from "../store";
-import type { ProjectWithStats } from "../types";
+import type { ProjectWithStats, TeacherSettings } from "../types";
 import {
   ConfirmModal,
   EmptyState,
@@ -34,17 +34,26 @@ function ProjectForm({
   initial,
   hasKey,
   busy,
+  teacher,
   onSubmit,
 }: {
   initial: FormState;
   hasKey: boolean;
   busy: boolean;
+  teacher?: TeacherSettings;
   onSubmit: (f: FormState) => void;
 }) {
   const [form, setForm] = useState<FormState>(initial);
   const set = (k: keyof FormState) => (
     e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
   ) => setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  // 设置页已拉取的模型列表（下拉框数据源）；当前值不在列表时也保留展示
+  const modelOptions = teacher
+    ? Array.from(
+        new Set([teacher.model, ...teacher.models].filter(Boolean)),
+      )
+    : [];
 
   return (
     <form
@@ -73,6 +82,38 @@ function ProjectForm({
           onChange={set("description")}
         />
       </div>
+      {modelOptions.length > 0 && (
+        <div>
+          <label className="label">教师模型选择（来自设置页已拉取列表）</label>
+          <select
+            className="input"
+            value={modelOptions.includes(form.teacher_model) ? form.teacher_model : ""}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (!v) return;
+              setForm((f) => ({
+                ...f,
+                teacher_model: v,
+                // 端点为空时一并填入全局配置（用户已填则不覆盖）
+                teacher_endpoint: f.teacher_endpoint.trim()
+                  ? f.teacher_endpoint
+                  : (teacher?.base_url ?? ""),
+              }));
+            }}
+          >
+            <option value="">— 选择模型，或在下方手动填写 —</option>
+            {modelOptions.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+          <p className="text-[11px] text-slate-500 mt-1">
+            选择后自动填入模型名{teacher?.base_url ? "与端点" : ""}
+            ；仍可手动修改。配置入口：设置 → 教师模型配置。
+          </p>
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="label">教师模型</label>
@@ -94,7 +135,15 @@ function ProjectForm({
         </div>
       </div>
       <div>
-        <label className="label">API Key（只写不读回；留空 = 不修改）</label>
+        <label className="label">
+          API Key（只写不读回；留空 = 不修改）
+          {teacher?.has_api_key && (
+            <span className="text-slate-500">
+              {" "}
+              · 全局教师 Key 已配置，留空即复用
+            </span>
+          )}
+        </label>
         <input
           className="input"
           type="password"
@@ -131,6 +180,12 @@ export default function ProjectsPage({
   const projectsQuery = useQuery({
     queryKey: ["projects"],
     queryFn: api.listProjects,
+  });
+  // 全局教师模型配置（设置页拉取的模型列表 → 新建项目下拉框）
+  const teacherQuery = useQuery({
+    queryKey: ["teacher-settings"],
+    queryFn: api.getTeacherSettings,
+    retry: 0,
   });
   const currentProjectId = useUIStore((s) => s.currentProjectId);
 
@@ -302,6 +357,7 @@ export default function ProjectsPage({
             }
             hasKey={!!editing?.has_api_key}
             busy={saveMut.isPending}
+            teacher={teacherQuery.data}
             onSubmit={(f) => saveMut.mutate(f)}
           />
         </Modal>
