@@ -329,7 +329,10 @@ def main() -> int:
 
         r = c.get(f"{base}/api/qgen/{jid4}/files/questions.csv")
         assert r.status_code == 200
-        assert r.text.startswith("question,difficulty,topic"), r.text[:60]
+        # utf-8-sig：BOM 保留在流中（Excel 直开不乱码），断言时剥掉
+        assert r.text.lstrip("\ufeff").startswith(
+            "question,difficulty,topic"
+        ), r.text[:60]
         ok("AI 出题：CSV 下载（UTF-8 BOM 表头校验）")
 
         teacher.shutdown()
