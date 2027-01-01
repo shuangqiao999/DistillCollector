@@ -5,7 +5,7 @@ from sqlmodel import Session, select
 
 from app.infra.db import get_engine
 from app.infra import secrets
-from app.models.tables import ImportBatch, Project, PromptRecord
+from app.models.tables import ImportBatch, Project, PromptRecord, QgenJob
 
 
 def _create(env, name="测试项目", **kw):
@@ -85,18 +85,31 @@ def test_delete_cascades(env) -> None:
         )
         session.add(rec)
         session.commit()
+        # AI 出题任务（外键引用 project.id —— 删除项目必须一并清理）
+        session.add(
+            QgenJob(
+                project_id=pid,
+                plan_json="{}",
+                status="completed",
+                total_planned=1,
+                model="m",
+            )
+        )
+        session.commit()
 
     res = env.client.delete(f"/api/projects/{pid}")
     assert res.status_code == 200
     deleted = res.json()["deleted"]
     assert deleted["records"] == 1
     assert deleted["batches"] == 1
+    assert deleted["qgen"] == 1
 
     assert env.client.get(f"/api/projects/{pid}").status_code == 404
     with Session(get_engine()) as session:
         assert session.exec(select(Project)).all() == []
         assert session.exec(select(ImportBatch)).all() == []
         assert session.exec(select(PromptRecord)).all() == []
+        assert session.exec(select(QgenJob)).all() == []
 
 
 def test_dedup_unique_constraint(env) -> None:

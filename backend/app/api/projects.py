@@ -23,6 +23,7 @@ from ..models.tables import (
     ImportBatch,
     Project,
     PromptRecord,
+    QgenJob,
     utcnow,
 )
 
@@ -201,13 +202,20 @@ def delete_project(project_id: int, session: Session = Depends(get_session)) -> 
     exports_deleted = len(exports)
     session.exec(sa_delete(ExportJob).where(ExportJob.project_id == project_id))
 
+    # AI 出题任务（外键引用 project.id，foreign_keys=ON 下必须显式清理）
+    qgen_deleted = session.exec(
+        select(func.count()).select_from(QgenJob).where(QgenJob.project_id == project_id)
+    ).one()
+    session.exec(sa_delete(QgenJob).where(QgenJob.project_id == project_id))
+
     # 文件清理（审查第 2 轮 L7）：原实现对 output_path（目录）用 Path.unlink
     # 抛 IsADirectoryError 被吞 → 导出 JSONL 全部残留；preview sidecar 也
-    # 从不清理。改为目录级 rmtree：uploads/{pid}（留存文件/预览/错误报告）
-    # 与 exports/{pid}（产物/manifest）整体移除。
+    # 从不清理。改为目录级 rmtree：uploads/{pid}（留存文件/预览/错误报告）、
+    # exports/{pid}（产物/manifest）与 qgen/{pid}（出题 CSV）整体移除。
     for d in (
         config.uploads_dir / str(project_id),
         config.exports_dir / str(project_id),
+        config.data_dir / "qgen" / str(project_id),
     ):
         shutil.rmtree(d, ignore_errors=True)
 
@@ -221,5 +229,6 @@ def delete_project(project_id: int, session: Session = Depends(get_session)) -> 
             "attempts": attempts_deleted,
             "batches": batches_deleted,
             "exports": exports_deleted,
+            "qgen": qgen_deleted,
         },
     }
