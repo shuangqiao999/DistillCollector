@@ -73,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 
 ```text
 ├─ src-tauri/           # Tauri 壳：sidecar 生命周期/托盘/单实例/Job Object
-├─ src/                 # React 前端（pages: Projects/Import/Collect/Review/Export/Settings）
+├─ src/                 # React 前端（pages: Projects/Import/Collect/Review/Export/Usage/Settings）
 ├─ backend/             # FastAPI sidecar（api/domain/services/infra/models）
 │  ├─ build.spec        # PyInstaller onedir 配置
 │  └─ entry.py          # 冻结入口
@@ -88,3 +88,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 - 唯一对外网络调用：用户配置的教师模型端点（设置页「拉取模型列表」亦仅访问该端点）。
 - API Key（项目级/全局教师）优先存系统密钥库，降级本地文件；掩码展示、只写不读回。
 - 导出默认 PII 脱敏（手机号/邮箱/身份证/银行卡 → 占位符或整条剔除），统计写入 manifest。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源——可自由使用、修改、分发，包括商业场景；请保留版权与许可声明。

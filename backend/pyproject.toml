@@ -3,6 +3,7 @@ name = "distill-collector-backend"
 version = "0.1.0"
 description = "DistillCollector Python sidecar — FastAPI + SQLModel + SQLite 本地蒸馏数据收集后端"
 requires-python = ">=3.11"
+license = { text = "MIT" }
 authors = [{ name = "DistillCollector" }]
 
 dependencies = [
