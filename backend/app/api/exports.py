@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Literal
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -39,6 +40,20 @@ class ExportRequest(BaseModel):
     val_ratio: float = Field(0.0, ge=0, lt=1)
     test_ratio: float = Field(0.0, ge=0, lt=1)
     seed: int = Field(42, ge=0)
+    # ── LLM 裁判评分门禁（score_min 非空启用）──
+    score_min: float | None = Field(
+        None, ge=0, le=10, description="质量评分阈值（0-10），低于则剔除；null=关闭"
+    )
+    judge_source: Literal["teacher", "global", "custom"] = Field(
+        "teacher",
+        description="裁判来源：teacher=项目教师模型 / global=设置页全局裁判 / custom=自定义端点",
+    )
+    judge_endpoint: str = Field("", max_length=500, description="custom 必填；teacher 源可显式覆盖")
+    judge_model: str = Field("", max_length=200, description="同上")
+    judge_api_key: str = Field(
+        "", max_length=500, description="只写：不落盘不回传；空=项目/全局 Key"
+    )
+    judge_concurrency: int = Field(3, ge=1, le=10)
 
 
 class ReviewRequest(BaseModel):
@@ -64,6 +79,12 @@ def _filters(body: ExportRequest) -> ExportFilters:
         val_ratio=body.val_ratio,
         test_ratio=body.test_ratio,
         seed=body.seed,
+        score_min=body.score_min,
+        judge_source=body.judge_source,
+        judge_endpoint=body.judge_endpoint,
+        judge_model=body.judge_model,
+        judge_api_key=body.judge_api_key,
+        judge_concurrency=body.judge_concurrency,
     )
 
 

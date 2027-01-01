@@ -83,6 +83,17 @@ export interface TeacherSettingsInput {
   models?: string[] | null;
 }
 
+// 全局裁判模型配置（导出评分门禁用；与教师同构、独立存储）
+export interface JudgeSettings {
+  provider: string;
+  base_url: string;
+  model: string;
+  models: string[];
+  has_api_key: boolean;
+}
+
+export type JudgeSettingsInput = TeacherSettingsInput;
+
 // ── 题集导入（设计书 §5/§6.2）──
 
 export interface ImportBatch {
@@ -222,6 +233,24 @@ export interface ExportFiltersInput {
   val_ratio?: number;
   test_ratio?: number;
   seed?: number;
+  // LLM 裁判评分门禁
+  score_min?: number | null;
+  judge_source?: "teacher" | "global" | "custom";
+  judge_endpoint?: string;
+  judge_model?: string;
+  judge_api_key?: string; // 只写：后端永不回传明文（掩码为 "***"）
+  judge_concurrency?: number;
+}
+
+export interface JudgeGateStats {
+  enabled: boolean;
+  score_min: number | null;
+  judge_source?: string;
+  judged: number;
+  cache_hits: number;
+  dropped: number;
+  failed: number;
+  avg: number | null;
 }
 
 export interface GateStats {
@@ -233,6 +262,7 @@ export interface GateStats {
   tag_dropped: number;
   pii: { policy_hits: Record<string, number>; dropped: number };
   dedup_removed: number;
+  judge?: JudgeGateStats;
   review: { approved: number; rejected: number; unreviewed: number };
   final: number;
 }
@@ -240,6 +270,14 @@ export interface GateStats {
 export interface ExportPreview {
   gates: GateStats;
   split: Record<string, number>;
+  scoring?: {
+    enabled: boolean;
+    score_min: number;
+    judge_endpoint: string;
+    judge_model: string;
+    candidates: number;
+    note: string;
+  };
 }
 
 export interface ExportFileEntry {

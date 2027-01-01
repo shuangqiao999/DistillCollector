@@ -121,3 +121,22 @@ def get_global_api_key() -> str | None:
 
 def delete_global_api_key() -> None:
     _delete_entry(GLOBAL_USERNAME, GLOBAL_FILE_KEY)
+
+
+# ── 全局裁判模型 Key（设置页「裁判模型配置」；导出评分门禁
+# judge_source="global" 时优先使用，与教师 Key 分库隔离）──
+
+JUDGE_USERNAME = "judge-global"
+JUDGE_FILE_KEY = "__judge__"
+
+
+def set_global_judge_key(key: str) -> None:
+    _set_entry(JUDGE_USERNAME, JUDGE_FILE_KEY, key)
+
+
+def get_global_judge_key() -> str | None:
+    return _get_entry(JUDGE_USERNAME, JUDGE_FILE_KEY)
+
+
+def delete_global_judge_key() -> None:
+    _delete_entry(JUDGE_USERNAME, JUDGE_FILE_KEY)

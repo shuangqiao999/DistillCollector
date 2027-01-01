@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import type { ProviderPreset } from "../types";
+import type { ProviderPreset, TeacherSettings, TeacherSettingsInput } from "../types";
 import { PageHeader, Spinner } from "../components";
 
 function InfoRow({ label, value }: { label: string; value: string }) {
@@ -13,15 +13,37 @@ function InfoRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-// ── 教师模型配置（全局）：供应商预设 + 拉取模型列表 + 保存 ──
+// ── 通用模型接入点配置卡（教师 / 裁判同构复用）──
 // 参照 Memora 设置页：预设选定端点 →「拉取模型列表」→ 选模型 → 保存。
-// 保存后的模型列表缓存供「新建项目」下拉框选择；全局 Key 收集时跨项目复用。
+// 教师卡保存后的模型列表缓存供「新建项目」下拉框选择；全局 Key 收集时
+// 跨项目复用（项目级 Key 优先）。裁判卡用于导出评分门禁（独立 Key 存储）。
 
-function TeacherSettingsCard({
-  showToast,
-}: {
+interface ModelCardProps {
   showToast: (kind: "ok" | "err", text: string) => void;
-}) {
+  title: string;
+  desc: string;
+  queryKey: string;
+  getSettings: () => Promise<TeacherSettings>;
+  saveSettings: (input: TeacherSettingsInput) => Promise<TeacherSettings>;
+  fetchModels: (input: {
+    base_url?: string;
+    api_key?: string | null;
+  }) => Promise<string[]>;
+  savedNoun: string; // 「教师模型」/「裁判模型」
+  keyHint: string; // 已存 Key 的提示文案
+}
+
+function ModelSettingsCard({
+  showToast,
+  title,
+  desc,
+  queryKey,
+  getSettings,
+  saveSettings,
+  fetchModels,
+  savedNoun,
+  keyHint,
+}: ModelCardProps) {
   const queryClient = useQueryClient();
   const presetsQuery = useQuery({
     queryKey: ["providers"],
@@ -29,8 +51,8 @@ function TeacherSettingsCard({
     retry: 1,
   });
   const settingsQuery = useQuery({
-    queryKey: ["teacher-settings"],
-    queryFn: api.getTeacherSettings,
+    queryKey: [queryKey],
+    queryFn: getSettings,
     retry: 1,
   });
 
@@ -66,7 +88,7 @@ function TeacherSettingsCard({
 
   const fetchMut = useMutation({
     mutationFn: () =>
-      api.fetchTeacherModels({
+      fetchModels({
         base_url: baseUrl.trim() || undefined,
         api_key: keyEdited ? apiKey : null, // 未改动 → 后端回退已存 Key
       }),
@@ -84,7 +106,7 @@ function TeacherSettingsCard({
 
   const saveMut = useMutation({
     mutationFn: () =>
-      api.saveTeacherSettings({
+      saveSettings({
         provider,
         base_url: baseUrl.trim(),
         model: model.trim(),
@@ -92,8 +114,8 @@ function TeacherSettingsCard({
         models: fetched ?? null,
       }),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["teacher-settings"] });
-      showToast("ok", "教师模型配置已保存");
+      queryClient.invalidateQueries({ queryKey: [queryKey] });
+      showToast("ok", `${savedNoun}配置已保存`);
     },
     onError: (e: Error) => showToast("err", e.message),
   });
@@ -105,13 +127,8 @@ function TeacherSettingsCard({
 
   return (
     <div className="card mb-4">
-      <div className="text-sm font-medium text-slate-200 mb-1">
-        教师模型配置（全局）
-      </div>
-      <p className="text-[11px] text-slate-500 mb-3">
-        选择供应商预设并拉取模型列表；保存后「新建项目」可直接下拉选择模型，
-        全局 Key 默认被各项目复用（项目级 Key 优先）。
-      </p>
+      <div className="text-sm font-medium text-slate-200 mb-1">{title}</div>
+      <p className="text-[11px] text-slate-500 mb-3">{desc}</p>
 
       {settingsQuery.isLoading && <Spinner />}
 
@@ -173,9 +190,7 @@ function TeacherSettingsCard({
               }
             />
             {saved.has_api_key && !keyEdited && (
-              <p className="text-[11px] text-slate-500 mt-1">
-                🔑 全局 Key 已存储（系统密钥库优先）；收集时项目未配 Key 即复用。
-              </p>
+              <p className="text-[11px] text-slate-500 mt-1">🔑 {keyHint}</p>
             )}
           </div>
 
@@ -229,7 +244,7 @@ function TeacherSettingsCard({
           <div className="flex items-center justify-between pt-1">
             <span className="text-[11px] text-slate-500">
               {saved.model
-                ? `当前已保存：${saved.model || "（未选模型）"}`
+                ? `当前已保存：${savedNoun} ${saved.model}`
                 : "尚未保存过配置"}
             </span>
             <button
@@ -268,9 +283,31 @@ export default function SettingsPage({
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
-      <PageHeader title="设置" desc="教师模型配置、运行状态与本地数据位置" />
+      <PageHeader title="设置" desc="教师/裁判模型配置、运行状态与本地数据位置" />
       <div className="flex-1 overflow-y-auto px-6 py-4 max-w-2xl">
-        <TeacherSettingsCard showToast={showToast} />
+        <ModelSettingsCard
+          showToast={showToast}
+          title="教师模型配置（全局）"
+          desc="选择供应商预设并拉取模型列表；保存后「新建项目」可直接下拉选择模型，全局 Key 默认被各项目复用（项目级 Key 优先）。"
+          queryKey="teacher-settings"
+          getSettings={api.getTeacherSettings}
+          saveSettings={api.saveTeacherSettings}
+          fetchModels={api.fetchTeacherModels}
+          savedNoun="教师模型"
+          keyHint="全局 Key 已存储（系统密钥库优先）；收集时项目未配 Key 即复用。"
+        />
+
+        <ModelSettingsCard
+          showToast={showToast}
+          title="裁判模型配置（全局 · 可选）"
+          desc="用于导出质量评分门禁（LLM 裁判给教师响应打分）。建议与教师模型不同源——自评分偏宽；只有单模型时可留空，导出时直接用项目教师模型评分。Key 与教师独立存储。"
+          queryKey="judge-settings"
+          getSettings={api.getJudgeSettings}
+          saveSettings={api.saveJudgeSettings}
+          fetchModels={api.fetchJudgeModels}
+          savedNoun="裁判模型"
+          keyHint="裁判 Key 已单独存储（与教师 Key 互不影响）。"
+        />
 
         <div className="card mb-4">
           <div className="text-sm font-medium text-slate-200 mb-2">

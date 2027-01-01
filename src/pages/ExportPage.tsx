@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, streamExportProgress } from "../api";
-import type { ExportFiltersInput, ExportJob, GateStats, ProgressEvent } from "../types";
+import type {
+  ExportFiltersInput,
+  ExportJob,
+  ExportPreview,
+  GateStats,
+  ProgressEvent,
+} from "../types";
 import type { WorkflowPageProps } from "../workflow";
 import {
   EmptyState,
@@ -90,6 +96,15 @@ function ManifestModal({
               </pre>
             </div>
           )}
+          {(parsed.scoring as Record<string, unknown> | undefined)?.enabled ===
+            true && (
+            <div>
+              <div className="label">LLM 裁判评分</div>
+              <pre className="text-[11px] text-slate-300 bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2 overflow-x-auto">
+                {JSON.stringify(parsed.scoring, null, 2)}
+              </pre>
+            </div>
+          )}
           {((parsed.split as Record<string, unknown> | undefined)?.enabled === true) && (
             <div>
               <div className="label">数据集划分</div>
@@ -106,7 +121,15 @@ function ManifestModal({
 
 // ── 门禁预览卡片 ──
 
-function GatePreview({ gates, split }: { gates: GateStats; split: Record<string, number> }) {
+function GatePreview({
+  gates,
+  split,
+  scoring,
+}: {
+  gates: GateStats;
+  split: Record<string, number>;
+  scoring?: ExportPreview["scoring"];
+}) {
   const piiTotal = Object.values(gates.pii.policy_hits).reduce((a, b) => a + b, 0);
   return (
     <div className="card">
@@ -123,6 +146,13 @@ function GatePreview({ gates, split }: { gates: GateStats; split: Record<string,
         <StatChip label="去重剔除" value={gates.dedup_removed} />
         <StatChip label="最终导出" value={gates.final} className="!border-cyan-800 !text-cyan-300" />
       </div>
+      {scoring?.enabled && (
+        <div className="text-[11px] text-amber-300/90 mb-2">
+          ⚖ 评分门禁已启用：阈值 {scoring.score_min} 分，
+          {scoring.candidates} 条候选将调用裁判 {scoring.judge_model}
+          （预览不实际调用；实际调用量取决于评分缓存命中）。
+        </div>
+      )}
       {gates.final === 0 ? (
         <div className="text-xs text-amber-400">
           当前筛选下没有可导出的记录——请放宽条件（如包含未抽检、降低最小响应长度）。
@@ -158,12 +188,21 @@ export default function ExportPage({
     val_ratio: 0,
     test_ratio: 0,
     seed: 42,
+    score_min: null, // 评分门禁默认关闭
+    judge_source: "teacher",
+    judge_concurrency: 3,
   });
   const [tag, setTag] = useState("");
-  const [preview, setPreview] = useState<{ gates: GateStats; split: Record<string, number> } | null>(null);
+  const [preview, setPreview] = useState<ExportPreview | null>(null);
   const [activeJob, setActiveJob] = useState<ExportJob | null>(null);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [manifestJobId, setManifestJobId] = useState<number | null>(null);
+  // 全局裁判配置（judge_source=global 时展示已配置模型；未配置给出引导）
+  const judgeSettingsQuery = useQuery({
+    queryKey: ["judge-settings"],
+    queryFn: api.getJudgeSettings,
+    retry: 1,
+  });
 
   const projectId = project?.id ?? 0;
 
@@ -377,8 +416,143 @@ export default function ExportPage({
           )}
         </div>
 
+        {/* LLM 裁判评分门禁（大规模数据的自动质检层；人工只抽检边界样本） */}
+        <div className="card">
+          <div className="flex items-center gap-3 mb-2">
+            <label className="flex items-center gap-1.5 text-sm font-medium text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={filters.score_min != null}
+                onChange={(e) =>
+                  set("score_min", e.target.checked ? 7 : null)
+                }
+              />
+              ⚖ LLM 裁判评分门禁
+            </label>
+            <span className="text-[11px] text-slate-500">
+              裁判模型按 0-10 给教师响应打分，低于阈值自动剔除
+            </span>
+          </div>
+
+          {filters.score_min != null && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div>
+                  <label className="label">评分阈值（低于剔除）</label>
+                  <input
+                    className="input !py-1 text-xs"
+                    type="number"
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    value={filters.score_min}
+                    onChange={(e) =>
+                      set("score_min", Math.min(10, Math.max(0, Number(e.target.value) || 0)))
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="label">裁判来源</label>
+                  <select
+                    className="input !py-1 text-xs"
+                    value={filters.judge_source}
+                    onChange={(e) =>
+                      set("judge_source", e.target.value as ExportFiltersInput["judge_source"])
+                    }
+                  >
+                    <option value="teacher">项目教师模型（自评分）</option>
+                    <option value="global">全局裁判模型（设置页）</option>
+                    <option value="custom">自定义端点</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="label">并发数（1-10）</label>
+                  <input
+                    className="input !py-1 text-xs"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={filters.judge_concurrency ?? 3}
+                    onChange={(e) =>
+                      set(
+                        "judge_concurrency",
+                        Math.min(10, Math.max(1, Number(e.target.value) || 3)),
+                      )
+                    }
+                  />
+                </div>
+                {filters.judge_source === "global" && (
+                  <div>
+                    <label className="label">已配置裁判</label>
+                    <div className="text-xs text-slate-300 py-1 truncate">
+                      {judgeSettingsQuery.data?.model ? (
+                        <>
+                          {judgeSettingsQuery.data.model}
+                          <span className="text-slate-500">
+                            {" "}· {judgeSettingsQuery.data.base_url}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-amber-400">
+                          未配置——请到设置页填写，或改用其他来源
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {filters.judge_source === "custom" && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="label">裁判端点</label>
+                    <input
+                      className="input !py-1 text-xs"
+                      placeholder="如：https://api.example.com/v1"
+                      value={filters.judge_endpoint ?? ""}
+                      onChange={(e) => set("judge_endpoint", e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="label">裁判模型</label>
+                    <input
+                      className="input !py-1 text-xs"
+                      placeholder="模型名"
+                      value={filters.judge_model ?? ""}
+                      onChange={(e) => set("judge_model", e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="label">API Key（可选，只写不保存）</label>
+                    <input
+                      className="input !py-1 text-xs"
+                      type="password"
+                      placeholder="留空 = 项目/全局已存 Key"
+                      value={filters.judge_api_key ?? ""}
+                      onChange={(e) => set("judge_api_key", e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                {filters.judge_source === "teacher"
+                  ? "自评分偏宽（模型倾向给自己生成的内容打高分）——有条件时建议改用全局裁判或自定义端点。"
+                  : "评分按裁判模型缓存：同一裁判对同一记录不重复调用；更换裁判模型会自动重评。"}
+                裁判调用失败的记录保留不剔除（计入 manifest 告警），防止网络故障静默删数据。
+              </p>
+            </div>
+          )}
+        </div>
+
         {/* 门禁预览 */}
-        {preview && <GatePreview gates={preview.gates} split={preview.split} />}
+        {preview && (
+          <GatePreview
+            gates={preview.gates}
+            split={preview.split}
+            scoring={preview.scoring}
+          />
+        )}
 
         {/* 活动任务进度 */}
         {(activeJob || runningJob) && (
@@ -393,7 +567,7 @@ export default function ExportPage({
               )}
             </div>
             <div className="text-[11px] text-slate-500">
-              门禁 → 划分 → 写 JSONL → manifest，完成后自动刷新下方列表。
+              门禁 → 裁判评分（如启用）→ 划分 → 写 JSONL → manifest，完成后自动刷新下方列表。
             </div>
           </div>
         )}

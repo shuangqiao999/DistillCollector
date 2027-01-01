@@ -96,6 +96,26 @@ class AppSetting(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class RecordScore(SQLModel, table=True):
+    """LLM 裁判评分缓存 — 导出质量评分门禁（rubric 0-10）。
+
+    按 (prompt_id, judge_model) 唯一：同一裁判模型不重复调用（缓存复用），
+    更换裁判模型时自动重评（避免不同标准的成绩混用）。
+    新表由 create_all 自动建（旧库升级无需迁移）。
+    """
+
+    __table_args__ = (
+        UniqueConstraint("prompt_id", "judge_model", name="uq_prompt_judge"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    prompt_id: int = Field(foreign_key="promptrecord.id", index=True)
+    judge_model: str = Field(index=True)
+    score: float  # 0-10
+    detail_json: str = "{}"  # {"reason", "judge_endpoint", "judge_model"}
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class ExportJob(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)

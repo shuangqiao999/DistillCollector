@@ -6,6 +6,8 @@
   → PII/敏感信息过滤（off/mask/drop，统计入 manifest）
   → 项目内去重 + 响应近似去重（归一化 sha256 精确去重，审查报告 §2 决策）
   → 人工抽检标记（驳回记录默认剔除）
+  → LLM 裁判评分门禁（score_min 启用时；置于全部廉价门禁之后，只对存活
+    记录调用裁判，控制成本；评分按裁判模型缓存复用，见 RecordScore）
   → train/val/test 划分（固定 seed 可复现）
   → 生成 manifest.json → 输出 distillation_dataset.jsonl
 
@@ -14,6 +16,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -22,19 +25,32 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import httpx
 from sqlmodel import Session, select
 
 from .. import __version__
 from ..config import config
 from ..domain.dedup import near_dup_hash
 from ..domain.pii import PII_POLICIES, scan_and_filter
+from ..domain.quality_judge import JudgeItem, score_items
+from ..domain.teacher_clients import normalize_endpoint
+from ..infra import secrets
 from ..infra.db import get_engine
 from ..infra.tasks import runner
-from ..models.tables import ExportJob, ImportBatch, Project, PromptRecord, utcnow
+from ..models.tables import (
+    AppSetting,
+    ExportJob,
+    ImportBatch,
+    Project,
+    PromptRecord,
+    RecordScore,
+    utcnow,
+)
 
 logger = logging.getLogger("distill.export")
 
 REVIEW_KEY = "_review"  # PromptRecord.metadata_json 内的人工抽检键（审查报告 §1 决策）
+_JUDGE_SETTING_KEY = "judge"  # AppSetting 中全局裁判配置的键（与 api/settings.py 一致）
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -57,9 +73,32 @@ class ExportFilters:
     val_ratio: float = 0.0
     test_ratio: float = 0.0
     seed: int = 42
+    # ── LLM 裁判评分门禁（score_min 启用）──
+    score_min: float | None = None  # None=关闭；否则 [0,10]，低于阈值剔除
+    judge_source: str = "teacher"  # teacher=项目教师(默认) / global=全局裁判 / custom=自定义
+    judge_endpoint: str = ""  # custom 必填；teacher 源下可显式覆盖
+    judge_model: str = ""  # 同上
+    judge_api_key: str = ""  # 只写：不落盘不回传；空 = 项目 Key → 全局 Key
+    judge_concurrency: int = 3
 
     def split_enabled(self) -> bool:
         return self.val_ratio > 0 or self.test_ratio > 0
+
+
+def public_filters(filters: ExportFilters) -> dict:
+    """对外安全的过滤参数：judge_api_key 永不落盘/回传（只写不读回）。"""
+    d = dict(filters.__dict__)
+    if d.get("judge_api_key"):
+        d["judge_api_key"] = "***"
+    return d
+
+
+def public_filters(filters: ExportFilters) -> dict:
+    """对外安全的过滤参数：judge_api_key 永不落盘/回传（只写不读回）。"""
+    d = dict(filters.__dict__)
+    if d.get("judge_api_key"):
+        d["judge_api_key"] = "***"
+    return d
 
 
 @dataclass
@@ -83,6 +122,8 @@ class GateStats:
     pii_hits: dict[str, int] = field(default_factory=dict)
     pii_dropped: int = 0
     dedup_removed: int = 0
+    # LLM 裁判评分门禁（score_min 启用时由 apply_score_gate 填充）
+    judge: dict = field(default_factory=dict)
     review_counts: dict[str, int] = field(
         default_factory=lambda: {"approved": 0, "rejected": 0, "unreviewed": 0}
     )
@@ -98,6 +139,7 @@ class GateStats:
             "tag_dropped": self.tag_dropped,
             "pii": {"policy_hits": self.pii_hits, "dropped": self.pii_dropped},
             "dedup_removed": self.dedup_removed,
+            "judge": self.judge,
             "review": self.review_counts,
             "final": self.final,
         }
@@ -132,6 +174,10 @@ def run_gates(
         raise ExportServiceError(422, "val_ratio + test_ratio 必须小于 1")
     if filters.min_response_chars < 0:
         raise ExportServiceError(422, "min_response_chars 不能为负")
+    if filters.score_min is not None and not (0 <= filters.score_min <= 10):
+        raise ExportServiceError(422, "score_min 须在 [0,10]（rubric 满分 10）")
+    if not (1 <= filters.judge_concurrency <= 10):
+        raise ExportServiceError(422, "judge_concurrency 须在 [1,10]")
 
     # 预解析标签筛选（避免循环内重复解析）
     tag_key: str | None = None
@@ -277,6 +323,205 @@ def apply_split(rows: list[ExportRow], filters: ExportFilters) -> dict[str, int]
     return {"train": n_train, "val": n_val, "test": n_test}
 
 
+# ── LLM 裁判评分门禁（score_min 启用时；置于全部廉价门禁之后）──
+
+
+@dataclass
+class ScoreGateResult:
+    """评分门禁结果（写入 manifest.scoring / gates.judge）。"""
+
+    enabled: bool = False
+    score_min: float | None = None
+    judge_source: str = "teacher"  # teacher / global / custom
+    judge_endpoint: str = ""
+    judge_model: str = ""
+    self_judging: bool = False  # 裁判 == 项目教师模型（自评分，标准偏宽）
+    judged: int = 0  # 本次实际调用裁判的记录数
+    cache_hits: int = 0  # 命中评分缓存（未调用裁判）
+    dropped: int = 0  # 低于阈值被剔除
+    failed: int = 0  # 裁判调用失败（记录保留，仅计数告警）
+    avg: float | None = None  # 存活记录平均分（无存活为 None）
+
+
+def _load_global_judge_config() -> tuple[str, str]:
+    """读全局裁判配置（AppSetting key="judge"，见 api/settings.py）。"""
+    with Session(get_engine()) as session:
+        row = session.get(AppSetting, _JUDGE_SETTING_KEY)
+    if row is None:
+        return "", ""
+    try:
+        data = json.loads(row.value_json)
+    except ValueError:
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    return str(data.get("base_url") or ""), str(data.get("model") or "").strip()
+
+
+def _resolve_judge_config(project: Project, filters: ExportFilters) -> tuple[str, str]:
+    """裁判端点/模型解析（judge_source 三来源）。
+
+    - custom：请求显式指定 judge_endpoint + judge_model（必填）。
+    - global：设置页「裁判模型配置」（与运动员分离，避免自评分偏宽）。
+    - teacher（默认）：项目教师模型；兼容旧参数——judge_endpoint/
+      judge_model 非空时视为显式覆盖。
+    """
+    source = (filters.judge_source or "teacher").strip()
+    if source == "custom":
+        endpoint = normalize_endpoint(filters.judge_endpoint)
+        model = (filters.judge_model or "").strip()
+        if not endpoint or not model:
+            raise ExportServiceError(
+                422, "自定义裁判须填写 judge_endpoint 与 judge_model"
+            )
+        return endpoint, model
+    if source == "global":
+        base, model = _load_global_judge_config()
+        endpoint = normalize_endpoint(base)
+        if not endpoint or not model:
+            raise ExportServiceError(
+                422, "请先在设置页配置全局裁判模型（端点 + 模型）"
+            )
+        return endpoint, model
+    if source != "teacher":
+        raise ExportServiceError(422, "judge_source 须为 teacher / global / custom")
+    endpoint = (filters.judge_endpoint or "").strip() or normalize_endpoint(
+        project.teacher_endpoint
+    )
+    model = (filters.judge_model or "").strip() or project.teacher_model
+    if not endpoint or not model:
+        raise ExportServiceError(
+            422,
+            "评分门禁需要裁判模型：请在项目设置配置教师模型、在设置页配置"
+            "全局裁判模型，或指定 judge_source=custom + judge_endpoint/judge_model",
+        )
+    return endpoint, model
+
+
+def apply_score_gate(
+    project_id: int,
+    rows: list[ExportRow],
+    filters: ExportFilters,
+    *,
+    publish=None,
+    transport: httpx.BaseTransport | None = None,
+) -> ScoreGateResult:
+    """对存活记录执行裁判评分，低于 score_min 的剔除。
+
+    - 评分按 (prompt_id, judge_model) 缓存于 RecordScore：同裁判不重复
+      调用；换裁判自动重评。
+    - 裁判失败不剔除（防基础设施故障静默删数据），计入 failed 告警。
+    - judge_api_key 只在本函数生命周期内使用，绝不落盘。
+    - transport 仅供测试注入 MockTransport。
+    """
+    result = ScoreGateResult()
+    if filters.score_min is None:
+        return result
+    result.enabled = True
+    result.score_min = filters.score_min
+    result.judge_source = (filters.judge_source or "teacher").strip()
+    if not rows:
+        return result
+
+    with Session(get_engine()) as session:
+        project = session.get(Project, project_id)
+        if project is None:
+            raise ExportServiceError(404, "项目不存在")
+        endpoint, model = _resolve_judge_config(project, filters)
+        result.judge_endpoint = endpoint
+        result.judge_model = model
+        result.self_judging = (
+            endpoint == normalize_endpoint(project.teacher_endpoint)
+            and model == project.teacher_model
+        )
+
+        # 评分缓存（同裁判模型复用；换模型自动重评；分片防 SQLite 变量上限）
+        rec_ids = [r.record_id for r in rows if r.record_id]
+        cached: dict[int, float] = {}
+        for i in range(0, len(rec_ids), 500):
+            chunk = rec_ids[i : i + 500]
+            if not chunk:
+                continue
+            for s in session.exec(
+                select(RecordScore).where(
+                    RecordScore.prompt_id.in_(chunk),  # type: ignore[attr-defined]
+                    RecordScore.judge_model == model,
+                )
+            ).all():
+                cached[s.prompt_id] = s.score
+
+        # Key 回退链：请求指定 → 全局裁判 Key（global/custom 源）→
+        # 项目级 Key → 全局教师 Key（与收集一致）
+        api_key = filters.judge_api_key
+        if not api_key and result.judge_source in ("global", "custom"):
+            api_key = secrets.get_global_judge_key() or ""
+        if not api_key:
+            api_key = secrets.get_api_key(project_id) or secrets.get_global_api_key() or ""
+
+        todo = [
+            JudgeItem(
+                record_id=r.record_id,
+                prompt=r.prompt_text,
+                system=r.system_prompt,
+                response=r.teacher_response,
+            )
+            for r in rows
+            if r.record_id not in cached
+        ]
+        result.cache_hits = len(rows) - len(todo)
+
+    # 裁判调用在工作线程内的独立事件循环执行（publish 经线程安全转发）
+    batch = asyncio.run(
+        score_items(
+            todo,
+            endpoint=endpoint,
+            model=model,
+            api_key=api_key,
+            concurrency=filters.judge_concurrency,
+            publish=publish,
+            transport=transport,
+        )
+    )
+    result.judged = len(batch.scores)
+    result.failed = len(batch.failed)
+
+    # 评分持久化（并发导出同项目时可能撞唯一约束 → 忽略，缓存下次生效）
+    if batch.scores:
+        detail = json.dumps(
+            {"judge_endpoint": endpoint, "judge_model": model}, ensure_ascii=False
+        )
+        with Session(get_engine()) as session:
+            for rec_id, (score, reason) in batch.scores.items():
+                d = json.loads(detail)
+                d["reason"] = reason
+                session.add(
+                    RecordScore(
+                        prompt_id=rec_id,
+                        judge_model=model,
+                        score=score,
+                        detail_json=json.dumps(d, ensure_ascii=False),
+                    )
+                )
+            try:
+                session.commit()
+            except Exception:  # noqa: BLE001 — IntegrityError 等：缓存尽力而为
+                session.rollback()
+
+    all_scores = {**cached, **{k: v[0] for k, v in batch.scores.items()}}
+    kept: list[ExportRow] = []
+    for r in rows:
+        score = all_scores.get(r.record_id)
+        if score is not None and score < filters.score_min:  # type: ignore[operator]
+            result.dropped += 1
+            continue
+        kept.append(r)
+    rows[:] = kept
+    surviving = [all_scores[r.record_id] for r in kept if r.record_id in all_scores]
+    if surviving:
+        result.avg = round(sum(surviving) / len(surviving), 2)
+    return result
+
+
 # ── 文件输出 ──
 
 
@@ -358,7 +603,8 @@ def create_export(project_id: int, filters: ExportFilters) -> dict:
         job = ExportJob(
             project_id=project_id,
             output_path="",
-            filter_json=json.dumps(filters.__dict__, ensure_ascii=False),
+            # judge_api_key 只写不落盘（public_filters 掩码）
+            filter_json=json.dumps(public_filters(filters), ensure_ascii=False),
             status="running",
         )
         session.add(job)
@@ -417,6 +663,34 @@ def run_export(
                 _fail("门禁后没有可导出的记录")
                 return
 
+            # LLM 裁判评分门禁（score_min 启用时；廉价门禁之后、划分之前）
+            score_result = apply_score_gate(
+                project_id, rows, filters, publish=publish
+            )
+            stats.judge = {
+                "enabled": score_result.enabled,
+                "score_min": score_result.score_min,
+                "judge_source": score_result.judge_source,
+                "judged": score_result.judged,
+                "cache_hits": score_result.cache_hits,
+                "dropped": score_result.dropped,
+                "failed": score_result.failed,
+                "avg": score_result.avg,
+            }
+            if score_result.enabled:
+                stats.final = len(rows)
+                publish(
+                    {
+                        "type": "progress",
+                        "phase": "scored",
+                        "rows": len(rows),
+                        "judge": stats.judge,
+                    }
+                )
+            if not rows:
+                _fail("评分门禁后没有可导出的记录（全部低于 score_min）")
+                return
+
             split_counts = apply_split(rows, filters)
             publish(
                 {
@@ -471,7 +745,21 @@ def run_export(
                 "teacher_model": teacher_model,
                 "teacher_endpoint": teacher_endpoint,
                 "created_at": utcnow().isoformat(),
-                "filters": filters.__dict__,
+                # judge_api_key 只写不读回：manifest 中永不落明文
+                "filters": public_filters(filters),
+                "scoring": {
+                    "enabled": score_result.enabled,
+                    "score_min": score_result.score_min,
+                    "judge_source": score_result.judge_source,
+                    "judge_endpoint": score_result.judge_endpoint,
+                    "judge_model": score_result.judge_model,
+                    "self_judging": score_result.self_judging,
+                    "judged": score_result.judged,
+                    "cache_hits": score_result.cache_hits,
+                    "dropped": score_result.dropped,
+                    "failed": score_result.failed,
+                    "avg": score_result.avg,
+                },
                 "gates": stats.as_dict(),
                 "split": {
                     "enabled": filters.split_enabled(),
@@ -572,12 +860,30 @@ def get_export_file(job_id: int, name: str) -> Path:
 
 
 def preview_export(project_id: int, filters: ExportFilters) -> dict:
-    """dry-run：只跑门禁统计，不写文件（导出页预览用）。"""
+    """dry-run：只跑门禁统计，不写文件（导出页预览用）。
+
+    评分门禁不实际调用裁判（避免预览烧钱），仅返回候选数提示。
+    """
     rows, stats = run_gates(project_id, filters)
     split_counts = (
         apply_split(rows, filters) if rows else {"train": 0}
     )
-    return {"gates": stats.as_dict(), "split": split_counts}
+    out: dict = {"gates": stats.as_dict(), "split": split_counts}
+    if filters.score_min is not None:
+        with Session(get_engine()) as session:
+            project = session.get(Project, project_id)
+        if project is None:  # run_gates 已校验，理论上不可达
+            raise ExportServiceError(404, "项目不存在")
+        endpoint, model = _resolve_judge_config(project, filters)
+        out["scoring"] = {
+            "enabled": True,
+            "score_min": filters.score_min,
+            "judge_endpoint": endpoint,
+            "judge_model": model,
+            "candidates": len(rows),
+            "note": "预览不调用裁判；实际调用量取决于评分缓存命中",
+        }
+    return out
 
 
 # ── 人工抽检标记（设计书 §9.4；审查报告 §1 决策：metadata_json._review）──

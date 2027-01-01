@@ -8,6 +8,8 @@ import type {
   Health,
   ImportBatch,
   ImportPreview,
+  JudgeSettings,
+  JudgeSettingsInput,
   ProgressEvent,
   Project,
   ProjectCreateInput,
@@ -156,6 +158,22 @@ export const api = {
   // 拉取模型列表：后端回退已存配置/Key；超时给足（远端服务可能慢）
   fetchTeacherModels: (input: { base_url?: string; api_key?: string | null }) =>
     req<{ models: string[] }>("/settings/teacher/fetch-models", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }, 30_000).then((r) => r.models),
+
+  // 设置 — 全局裁判模型配置（导出评分门禁；与教师同构、独立存储）
+  getJudgeSettings: () =>
+    req<{ settings: JudgeSettings }>("/settings/judge").then(
+      (r) => r.settings,
+    ),
+  saveJudgeSettings: (input: JudgeSettingsInput) =>
+    req<{ settings: JudgeSettings }>("/settings/judge", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }).then((r) => r.settings),
+  fetchJudgeModels: (input: { base_url?: string; api_key?: string | null }) =>
+    req<{ models: string[] }>("/settings/judge/fetch-models", {
       method: "POST",
       body: JSON.stringify(input),
     }, 30_000).then((r) => r.models),
