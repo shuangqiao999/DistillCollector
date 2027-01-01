@@ -75,7 +75,8 @@ class ExportFilters:
     seed: int = 42
     # ── LLM 裁判评分门禁（score_min 启用）──
     score_min: float | None = None  # None=关闭；否则 [0,10]，低于阈值剔除
-    judge_source: str = "teacher"  # teacher=项目教师(默认) / global=全局裁判 / custom=自定义
+    # auto=已配置全局裁判则用之，否则回退项目教师（默认）；teacher=强制自评；custom=自定义
+    judge_source: str = "auto"
     judge_endpoint: str = ""  # custom 必填；teacher 源下可显式覆盖
     judge_model: str = ""  # 同上
     judge_api_key: str = ""  # 只写：不落盘不回传；空 = 项目 Key → 全局 Key
@@ -332,7 +333,7 @@ class ScoreGateResult:
 
     enabled: bool = False
     score_min: float | None = None
-    judge_source: str = "teacher"  # teacher / global / custom
+    judge_source: str = ""  # 实际来源：auto 解析后的 global / teacher / custom
     judge_endpoint: str = ""
     judge_model: str = ""
     self_judging: bool = False  # 裁判 == 项目教师模型（自评分，标准偏宽）
@@ -358,15 +359,21 @@ def _load_global_judge_config() -> tuple[str, str]:
     return str(data.get("base_url") or ""), str(data.get("model") or "").strip()
 
 
-def _resolve_judge_config(project: Project, filters: ExportFilters) -> tuple[str, str]:
-    """裁判端点/模型解析（judge_source 三来源）。
+def _resolve_judge_config(
+    project: Project, filters: ExportFilters
+) -> tuple[str, str, str]:
+    """裁判端点/模型解析（judge_source），返回 (endpoint, model, 实际来源)。
 
+    - auto（默认）：已配置全局裁判 → 用全局裁判；未配置 → 回退项目教师
+      模型（self_judging，单模型本地用户零配置可用）。
+    - teacher：强制项目教师模型（自评分；兼容旧参数——judge_endpoint/
+      judge_model 非空时视为显式覆盖）。
     - custom：请求显式指定 judge_endpoint + judge_model（必填）。
-    - global：设置页「裁判模型配置」（与运动员分离，避免自评分偏宽）。
-    - teacher（默认）：项目教师模型；兼容旧参数——judge_endpoint/
-      judge_model 非空时视为显式覆盖。
+
+    第三个返回值为「实际来源」（global/teacher/custom），供 Key 回退链
+    与 manifest 留痕（自动解析结果可见，不暗箱）。
     """
-    source = (filters.judge_source or "teacher").strip()
+    source = (filters.judge_source or "auto").strip()
     if source == "custom":
         endpoint = normalize_endpoint(filters.judge_endpoint)
         model = (filters.judge_model or "").strip()
@@ -374,17 +381,17 @@ def _resolve_judge_config(project: Project, filters: ExportFilters) -> tuple[str
             raise ExportServiceError(
                 422, "自定义裁判须填写 judge_endpoint 与 judge_model"
             )
-        return endpoint, model
-    if source == "global":
+        return endpoint, model, "custom"
+    if source not in ("auto", "teacher"):
+        raise ExportServiceError(422, "judge_source 须为 auto / teacher / custom")
+
+    if source == "auto":
         base, model = _load_global_judge_config()
         endpoint = normalize_endpoint(base)
-        if not endpoint or not model:
-            raise ExportServiceError(
-                422, "请先在设置页配置全局裁判模型（端点 + 模型）"
-            )
-        return endpoint, model
-    if source != "teacher":
-        raise ExportServiceError(422, "judge_source 须为 teacher / global / custom")
+        if endpoint and model:
+            return endpoint, model, "global"
+        # 未配置全局裁判 → 回退项目教师（自评分）
+
     endpoint = (filters.judge_endpoint or "").strip() or normalize_endpoint(
         project.teacher_endpoint
     )
@@ -395,7 +402,7 @@ def _resolve_judge_config(project: Project, filters: ExportFilters) -> tuple[str
             "评分门禁需要裁判模型：请在项目设置配置教师模型、在设置页配置"
             "全局裁判模型，或指定 judge_source=custom + judge_endpoint/judge_model",
         )
-    return endpoint, model
+    return endpoint, model, "teacher"
 
 
 def apply_score_gate(
@@ -419,7 +426,6 @@ def apply_score_gate(
         return result
     result.enabled = True
     result.score_min = filters.score_min
-    result.judge_source = (filters.judge_source or "teacher").strip()
     if not rows:
         return result
 
@@ -427,7 +433,8 @@ def apply_score_gate(
         project = session.get(Project, project_id)
         if project is None:
             raise ExportServiceError(404, "项目不存在")
-        endpoint, model = _resolve_judge_config(project, filters)
+        endpoint, model, resolved_source = _resolve_judge_config(project, filters)
+        result.judge_source = resolved_source
         result.judge_endpoint = endpoint
         result.judge_model = model
         result.self_judging = (
@@ -450,10 +457,10 @@ def apply_score_gate(
             ).all():
                 cached[s.prompt_id] = s.score
 
-        # Key 回退链：请求指定 → 全局裁判 Key（global/custom 源）→
+        # Key 回退链：请求指定 → 全局裁判 Key（解析为 global 源时）→
         # 项目级 Key → 全局教师 Key（与收集一致）
         api_key = filters.judge_api_key
-        if not api_key and result.judge_source in ("global", "custom"):
+        if not api_key and resolved_source == "global":
             api_key = secrets.get_global_judge_key() or ""
         if not api_key:
             api_key = secrets.get_api_key(project_id) or secrets.get_global_api_key() or ""
@@ -874,12 +881,17 @@ def preview_export(project_id: int, filters: ExportFilters) -> dict:
             project = session.get(Project, project_id)
         if project is None:  # run_gates 已校验，理论上不可达
             raise ExportServiceError(404, "项目不存在")
-        endpoint, model = _resolve_judge_config(project, filters)
+        endpoint, model, resolved_source = _resolve_judge_config(project, filters)
         out["scoring"] = {
             "enabled": True,
             "score_min": filters.score_min,
+            "judge_source": resolved_source,
             "judge_endpoint": endpoint,
             "judge_model": model,
+            "self_judging": (
+                endpoint == normalize_endpoint(project.teacher_endpoint)
+                and model == project.teacher_model
+            ),
             "candidates": len(rows),
             "note": "预览不调用裁判；实际调用量取决于评分缓存命中",
         }

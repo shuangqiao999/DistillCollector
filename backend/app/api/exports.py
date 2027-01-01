@@ -44,9 +44,9 @@ class ExportRequest(BaseModel):
     score_min: float | None = Field(
         None, ge=0, le=10, description="质量评分阈值（0-10），低于则剔除；null=关闭"
     )
-    judge_source: Literal["teacher", "global", "custom"] = Field(
-        "teacher",
-        description="裁判来源：teacher=项目教师模型 / global=设置页全局裁判 / custom=自定义端点",
+    judge_source: Literal["auto", "teacher", "custom"] = Field(
+        "auto",
+        description="裁判来源：auto=已配置全局裁判则用之，否则项目教师 / teacher=强制教师自评 / custom=自定义端点",
     )
     judge_endpoint: str = Field("", max_length=500, description="custom 必填；teacher 源可显式覆盖")
     judge_model: str = Field("", max_length=200, description="同上")

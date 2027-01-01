@@ -456,7 +456,8 @@ def test_judge_settings_crud(env) -> None:
     assert t["model"] == ""
 
 
-def test_score_gate_global_source(env) -> None:
+def test_score_gate_auto_prefers_global(env) -> None:
+    """auto（默认）：已配置全局裁判 → 自动用裁判（运动员 ≠ 裁判）。"""
     pid = make_project(env)
     add_completed(pid, [("题A", "解答A")])
     r = env.client.put(
@@ -469,25 +470,32 @@ def test_score_gate_global_source(env) -> None:
     result = apply_score_gate(
         pid,
         rows,
-        ExportFilters(score_min=7.0, judge_source="global"),
+        ExportFilters(score_min=7.0),  # judge_source 缺省 = auto
         transport=judge_transport({"题A": 9}, calls),
     )
-    assert result.judge_source == "global"
+    assert result.judge_source == "global"  # 解析后来源留痕
     assert result.judge_endpoint == "http://judge.global/v1"
     assert result.judge_model == "global-judge"
-    assert not result.self_judging  # 裁判 ≠ 运动员
+    assert not result.self_judging
     assert calls and json.loads(calls[0].content)["model"] == "global-judge"
 
 
-def test_score_gate_global_requires_config(env) -> None:
+def test_score_gate_auto_falls_back_to_teacher(env) -> None:
+    """auto：未配置全局裁判 → 回退项目教师模型（单模型用户零配置可用）。"""
     pid = make_project(env)
     add_completed(pid, [("题A", "解答A")])
-    with pytest.raises(ExportServiceError) as ei:
-        apply_score_gate(
-            pid, rows_of(pid), ExportFilters(score_min=7.0, judge_source="global")
-        )
-    assert ei.value.status_code == 422
-    assert "全局裁判" in ei.value.detail
+    calls: list = []
+    result = apply_score_gate(
+        pid,
+        rows_of(pid),
+        ExportFilters(score_min=7.0),
+        transport=judge_transport({"题A": 9}, calls),
+    )
+    assert result.judge_source == "teacher"
+    assert result.judge_endpoint == ENDPOINT
+    assert result.judge_model == MODEL
+    assert result.self_judging  # 运动员 == 裁判（manifest 留痕）
+    assert calls
 
 
 def test_score_gate_custom_source(env) -> None:
@@ -523,11 +531,12 @@ def test_score_gate_custom_source(env) -> None:
 def test_score_gate_invalid_source(env) -> None:
     pid = make_project(env)
     add_completed(pid, [("题A", "解答A")])
-    with pytest.raises(ExportServiceError) as ei:
-        apply_score_gate(
-            pid, rows_of(pid), ExportFilters(score_min=7.0, judge_source="xxx")
-        )
-    assert ei.value.status_code == 422
+    for bad in ("xxx", "global"):  # global 已并入 auto（不再单独存在）
+        with pytest.raises(ExportServiceError) as ei:
+            apply_score_gate(
+                pid, rows_of(pid), ExportFilters(score_min=7.0, judge_source=bad)
+            )
+        assert ei.value.status_code == 422
 
 
 def test_export_api_judge_source_e2e(env) -> None:
@@ -545,7 +554,7 @@ def test_export_api_judge_source_e2e(env) -> None:
         assert r.status_code == 200
         r = env.client.post(
             f"/api/projects/{pid}/exports",
-            json={"score_min": 7.0, "judge_source": "global"},
+            json={"score_min": 7.0},  # judge_source 缺省 = auto → 用已配置的全局裁判
         )
         assert r.status_code == 202, r.text
         job = wait_job(env, r.json()["id"])
@@ -555,7 +564,8 @@ def test_export_api_judge_source_e2e(env) -> None:
         from pathlib import Path
 
         manifest = json.loads(Path(job["manifest_path"]).read_text(encoding="utf-8"))
-        assert manifest["scoring"]["judge_source"] == "global"
+        assert manifest["filters"]["judge_source"] == "auto"  # 请求参数留痕
+        assert manifest["scoring"]["judge_source"] == "global"  # 解析结果留痕
         assert manifest["scoring"]["judge_model"] == "judge-m"
         assert manifest["scoring"]["self_judging"] is False
         assert manifest["scoring"]["dropped"] == 1

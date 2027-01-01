@@ -150,6 +150,7 @@ function GatePreview({
         <div className="text-[11px] text-amber-300/90 mb-2">
           ⚖ 评分门禁已启用：阈值 {scoring.score_min} 分，
           {scoring.candidates} 条候选将调用裁判 {scoring.judge_model}
+          {scoring.self_judging && "（自评分）"}
           （预览不实际调用；实际调用量取决于评分缓存命中）。
         </div>
       )}
@@ -189,7 +190,7 @@ export default function ExportPage({
     test_ratio: 0,
     seed: 42,
     score_min: null, // 评分门禁默认关闭
-    judge_source: "teacher",
+    judge_source: "auto", // 自动：有全局裁判用裁判，否则教师自评
     judge_concurrency: 3,
   });
   const [tag, setTag] = useState("");
@@ -460,8 +461,8 @@ export default function ExportPage({
                       set("judge_source", e.target.value as ExportFiltersInput["judge_source"])
                     }
                   >
-                    <option value="teacher">项目教师模型（自评分）</option>
-                    <option value="global">全局裁判模型（设置页）</option>
+                    <option value="auto">自动（推荐）</option>
+                    <option value="teacher">项目教师模型（强制自评分）</option>
                     <option value="custom">自定义端点</option>
                   </select>
                 </div>
@@ -481,20 +482,20 @@ export default function ExportPage({
                     }
                   />
                 </div>
-                {filters.judge_source === "global" && (
+                {filters.judge_source === "auto" && (
                   <div>
-                    <label className="label">已配置裁判</label>
+                    <label className="label">自动解析结果</label>
                     <div className="text-xs text-slate-300 py-1 truncate">
                       {judgeSettingsQuery.data?.model ? (
                         <>
-                          {judgeSettingsQuery.data.model}
+                          将使用全局裁判：{judgeSettingsQuery.data.model}
                           <span className="text-slate-500">
                             {" "}· {judgeSettingsQuery.data.base_url}
                           </span>
                         </>
                       ) : (
-                        <span className="text-amber-400">
-                          未配置——请到设置页填写，或改用其他来源
+                        <span className="text-amber-400/90">
+                          未配置全局裁判 → 使用项目教师模型（自评分）
                         </span>
                       )}
                     </div>
@@ -536,9 +537,12 @@ export default function ExportPage({
               )}
 
               <p className="text-[11px] text-slate-500 leading-relaxed">
-                {filters.judge_source === "teacher"
-                  ? "自评分偏宽（模型倾向给自己生成的内容打高分）——有条件时建议改用全局裁判或自定义端点。"
-                  : "评分按裁判模型缓存：同一裁判对同一记录不重复调用；更换裁判模型会自动重评。"}
+                {filters.judge_source === "auto" &&
+                  "自动：已配置全局裁判则用裁判评分（运动员 ≠ 裁判）；未配置则回退项目教师模型自评——单模型本地用户零配置可用。"}
+                {filters.judge_source === "teacher" &&
+                  "强制自评分：模型倾向给自己生成的内容打高分（标准偏宽）——有条件时建议改用自动或自定义端点。"}
+                {filters.judge_source === "custom" &&
+                  "评分按裁判模型缓存：同一裁判对同一记录不重复调用；更换裁判模型会自动重评。"}
                 裁判调用失败的记录保留不剔除（计入 manifest 告警），防止网络故障静默删数据。
               </p>
             </div>

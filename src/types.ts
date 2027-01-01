@@ -235,7 +235,7 @@ export interface ExportFiltersInput {
   seed?: number;
   // LLM 裁判评分门禁
   score_min?: number | null;
-  judge_source?: "teacher" | "global" | "custom";
+  judge_source?: "auto" | "teacher" | "custom"; // auto=有全局裁判用之，否则教师自评
   judge_endpoint?: string;
   judge_model?: string;
   judge_api_key?: string; // 只写：后端永不回传明文（掩码为 "***"）
@@ -273,8 +273,10 @@ export interface ExportPreview {
   scoring?: {
     enabled: boolean;
     score_min: number;
+    judge_source: "global" | "teacher" | "custom"; // 解析后的实际来源
     judge_endpoint: string;
     judge_model: string;
+    self_judging: boolean; // 裁判 == 项目教师模型（自评分）
     candidates: number;
     note: string;
   };
