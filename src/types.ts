@@ -111,7 +111,62 @@ export interface ProgressEvent {
   phase?: string;
   processed?: number;
   total?: number;
+  success?: number;
+  failed?: number;
   status?: string;
   message?: string;
   [key: string]: unknown;
+}
+
+// ── 教师模型收集（设计书 §6.3/§8）──
+
+export interface CollectStatus {
+  active: boolean;
+  by_status: Record<string, number>;
+}
+
+export interface RecoveryInfo {
+  reset: number;
+  projects: Record<string, number>;
+}
+
+export interface RecordBrief {
+  id: number;
+  batch_id: number | null;
+  status: string;
+  prompt_preview: string;
+  prompt_chars: number;
+  has_system: boolean;
+  response_preview: string;
+  response_chars: number;
+  error_message: string | null;
+  attempt_count: number;
+  source_file: string | null;
+  source_row: number | null;
+  updated_at: string | null;
+}
+
+export interface RecordDetail extends RecordBrief {
+  prompt_text: string;
+  system_prompt: string | null;
+  teacher_response: string | null;
+  metadata_json: string;
+  created_at: string | null;
+}
+
+export interface AttemptBrief {
+  id: number;
+  model: string;
+  status: string;
+  error: string | null;
+  latency_ms: number | null;
+  response_preview: string;
+  created_at: string | null;
+}
+
+export interface RecordsPage {
+  records: RecordBrief[];
+  total: number;
+  limit: number;
+  offset: number;
 }

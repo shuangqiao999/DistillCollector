@@ -1,5 +1,6 @@
 // ── DistillCollector API 客户端（开发走 Vite 代理，生产由后端同源承载）──
 import type {
+  AttemptBrief,
   CommitInput,
   Health,
   ImportBatch,
@@ -9,8 +10,13 @@ import type {
   ProjectCreateInput,
   ProjectPatchInput,
   ProjectWithStats,
+  RecoveryInfo,
+  RecordsPage,
+  RecordDetail,
   SystemInfo,
 } from "./types";
+
+export type SSEHandler = (type: string, data: ProgressEvent) => void;
 
 // 一律相对路径：生产构建由后端同源承载（壳导航到 http://127.0.0.1:{port}/），
 // 开发走 Vite 代理（对齐 Memora v0.17.5 决策，避免端口硬编码）。
@@ -173,20 +179,81 @@ export const api = {
   errorReportUrl: (batchId: number) => `/imports/${batchId}/errors`,
   templateDownload: (fmt: string) => api.download(`/templates/${fmt}`, `template.${fmt}`),
 
+  // 教师模型收集（设计书 §6.3/§8）
+  collectStatus: (projectId: number) =>
+    req<{ active: boolean; by_status: Record<string, number> }>(
+      `/projects/${projectId}/collect/status`,
+    ),
+  startCollect: (
+    projectId: number,
+    opts: {
+      concurrency?: number | null;
+      qps?: number | null;
+      max_retries?: number | null;
+      timeout_s?: number | null;
+      only_failed?: boolean;
+    },
+  ) =>
+    req<{ project_id: number; queued: number }>(`/projects/${projectId}/collect`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  stopCollect: (projectId: number) =>
+    req<{ ok: boolean; stopping: boolean }>(
+      `/projects/${projectId}/collect/stop`,
+      { method: "POST" },
+    ),
+  retryFailed: (projectId: number) =>
+    req<{ project_id: number; queued: number }>(
+      `/projects/${projectId}/collect/retry-failed`,
+      { method: "POST" },
+    ),
+  listRecords: (
+    projectId: number,
+    params: { status?: string; q?: string; limit?: number; offset?: number },
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.status) sp.set("status", params.status);
+    if (params.q) sp.set("q", params.q);
+    sp.set("limit", String(params.limit ?? 50));
+    sp.set("offset", String(params.offset ?? 0));
+    return req<RecordsPage>(`/projects/${projectId}/records?${sp.toString()}`);
+  },
+  getRecord: (recordId: number) =>
+    req<{ record: RecordDetail; attempts: AttemptBrief[] }>(
+      `/records/${recordId}`,
+    ),
+  createRecord: (projectId: number, prompt: string, systemPrompt?: string) =>
+    req<{ record: RecordDetail }>(`/projects/${projectId}/records`, {
+      method: "POST",
+      body: JSON.stringify({ prompt, system_prompt: systemPrompt || null }),
+    }),
+  retryRecord: (recordId: number) =>
+    req<{ record_id: number; queued: number }>(`/records/${recordId}/retry`, {
+      method: "POST",
+    }),
+  recoveryInfo: () => req<RecoveryInfo>("/collection/recovery"),
+
   download,
 };
 
-// ── SSE 进度流（设计书 §5.5/§6.2）──
+export const streamImportProgress = (batchId: number, onEvent: SSEHandler) =>
+  streamSSE(`/imports/${batchId}/progress`, onEvent);
+
+export const streamCollectProgress = (projectId: number, onEvent: SSEHandler) =>
+  streamSSE(`/projects/${projectId}/collect/progress`, onEvent);
+
+// ── SSE 进度流（设计书 §5.5/§6.2/§8）──
 // EventSource 无法带 Bearer 头，故用 fetch + ReadableStream 手动解析帧（对齐 Memora）。
-export function streamImportProgress(
-  batchId: number,
+export function streamSSE(
+  path: string,
   onEvent: (type: string, data: ProgressEvent) => void,
 ): { close: () => void } {
   const controller = new AbortController();
   void (async () => {
     let res: Response;
     try {
-      res = await fetch(`${API_BASE}/imports/${batchId}/progress`, {
+      res = await fetch(`${API_BASE}${path}`, {
         headers: { ...authHeaders() },
         signal: controller.signal,
       });

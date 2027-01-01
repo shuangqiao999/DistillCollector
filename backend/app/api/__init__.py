@@ -3,7 +3,7 @@
 部署形态（对齐 Memora 已验证方案，审查报告 §2.1）：
 - 生产：后端同源承载前端 dist/ 并注入 window.__DISTILL_TOKEN__，无 CORS 问题；
   Rust 壳从握手文件拿到 port/token 后把主窗口导航到 http://127.0.0.1:{port}/。
-- 开发：Vite 代理 /api → 127.0.0.1:8700，鉴权豁免（_auth_required()=False）。
+- 开发：Vite 代理 /api → 127.0.0.1:8710，鉴权豁免（_auth_required()=False）。
 """
 from __future__ import annotations
 
@@ -27,7 +27,9 @@ from .. import __version__
 from ..config import config
 from ..infra.db import get_engine
 from ..infra.tasks import runner
+from ..services.collect_service import recover_interrupted
 from . import projects, system
+from .collect import CollectServiceError, router as collect_router
 from .imports import ImportServiceError, router as imports_router
 
 logger = logging.getLogger("distill.api")
@@ -126,7 +128,8 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         get_engine()  # 首次启动初始化 schema（设计书 §13）
         runner.attach(asyncio.get_running_loop())  # 后台任务进度回发
-        # S4 将在此恢复未完成的收集任务（设计书 §8.2：重启恢复）
+        # 重启恢复（设计书 §8.2）：running → pending，信息供前端提示
+        app.state.recovery = recover_interrupted()
         yield
         runner.shutdown(wait=False)
 
@@ -157,9 +160,19 @@ def create_app() -> FastAPI:
     app.include_router(projects.router)
     app.include_router(system.router)
     app.include_router(imports_router)
+    app.include_router(collect_router)
 
     @app.exception_handler(ImportServiceError)
     async def _import_error_handler(_request, exc: ImportServiceError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
+
+    @app.exception_handler(CollectServiceError)
+    async def _collect_error_handler(_request, exc: CollectServiceError):
         from fastapi.responses import JSONResponse
 
         return JSONResponse(
