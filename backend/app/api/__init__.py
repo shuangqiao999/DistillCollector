@@ -30,6 +30,7 @@ from ..infra.tasks import runner
 from ..services.collect_service import recover_interrupted
 from . import projects, system
 from .collect import CollectServiceError, router as collect_router
+from .exports import ExportServiceError, router as exports_router
 from .imports import ImportServiceError, router as imports_router
 
 logger = logging.getLogger("distill.api")
@@ -161,6 +162,7 @@ def create_app() -> FastAPI:
     app.include_router(system.router)
     app.include_router(imports_router)
     app.include_router(collect_router)
+    app.include_router(exports_router)
 
     @app.exception_handler(ImportServiceError)
     async def _import_error_handler(_request, exc: ImportServiceError):
@@ -173,6 +175,15 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(CollectServiceError)
     async def _collect_error_handler(_request, exc: CollectServiceError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
+
+    @app.exception_handler(ExportServiceError)
+    async def _export_error_handler(_request, exc: ExportServiceError):
         from fastapi.responses import JSONResponse
 
         return JSONResponse(
