@@ -55,3 +55,63 @@ export interface ProjectCreateInput {
 }
 
 export type ProjectPatchInput = Partial<ProjectCreateInput>;
+
+// ── 题集导入（设计书 §5/§6.2）──
+
+export interface ImportBatch {
+  id: number;
+  project_id: number;
+  source_filename: string;
+  source_format: string;
+  file_hash: string;
+  encoding: string | null;
+  total_rows: number;
+  success_rows: number;
+  skipped_rows: number;
+  failed_rows: number;
+  status: string; // parsing / preview / committed / failed / rolled_back
+  error: string | null;
+  has_error_report: boolean;
+  created_at: string;
+}
+
+export interface ImportSample {
+  row: number;
+  data: Record<string, unknown> | string;
+}
+
+export interface ImportPreview {
+  batch_id: number;
+  status: string;
+  format: string;
+  encoding: string;
+  columns: string[];
+  samples: ImportSample[];
+  total_rows: number;
+  empty_rows: number;
+  bad_rows: number;
+  dup_rows: number;
+  file_size: number;
+}
+
+export interface CommitInput {
+  mapping: {
+    prompt?: string;
+    system_prompt?: string;
+    metadata?: string[];
+    include_unmapped?: boolean;
+  };
+  dedup_policy: "skip" | "overwrite" | "mark";
+  error_policy: "record_and_continue" | "fail_fast";
+  max_prompt_chars?: number | null;
+}
+
+export interface ProgressEvent {
+  type: string;
+  phase?: string;
+  processed?: number;
+  total?: number;
+  status?: string;
+  message?: string;
+  [key: string]: unknown;
+}

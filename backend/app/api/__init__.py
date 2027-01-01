@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -25,7 +26,9 @@ from pydantic import BaseModel
 from .. import __version__
 from ..config import config
 from ..infra.db import get_engine
+from ..infra.tasks import runner
 from . import projects, system
+from .imports import ImportServiceError, router as imports_router
 
 logger = logging.getLogger("distill.api")
 
@@ -122,8 +125,10 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         get_engine()  # 首次启动初始化 schema（设计书 §13）
+        runner.attach(asyncio.get_running_loop())  # 后台任务进度回发
         # S4 将在此恢复未完成的收集任务（设计书 §8.2：重启恢复）
         yield
+        runner.shutdown(wait=False)
 
     app = FastAPI(
         title="DistillCollector",
@@ -151,6 +156,16 @@ def create_app() -> FastAPI:
     )
     app.include_router(projects.router)
     app.include_router(system.router)
+    app.include_router(imports_router)
+
+    @app.exception_handler(ImportServiceError)
+    async def _import_error_handler(_request, exc: ImportServiceError):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
 
     @app.get("/health")
     def health() -> dict:

@@ -1,6 +1,10 @@
 // ── DistillCollector API 客户端（开发走 Vite 代理，生产由后端同源承载）──
 import type {
+  CommitInput,
   Health,
+  ImportBatch,
+  ImportPreview,
+  ProgressEvent,
   Project,
   ProjectCreateInput,
   ProjectPatchInput,
@@ -141,5 +145,90 @@ export const api = {
       method: "DELETE",
     }),
 
+  // 题集导入（设计书 §6.2）
+  createImport: (projectId: number, filename: string, content: ArrayBuffer) =>
+    req<ImportBatch>(
+      `/projects/${projectId}/imports?filename=${encodeURIComponent(filename)}`,
+      { method: "POST", body: content, headers: { "Content-Type": "application/octet-stream" } },
+      120_000,
+    ),
+  listImports: (projectId: number) =>
+    req<{ batches: ImportBatch[] }>(`/projects/${projectId}/imports`).then(
+      (r) => r.batches,
+    ),
+  getImportBatch: (batchId: number) =>
+    req<{ batch: ImportBatch }>(`/imports/${batchId}`).then((r) => r.batch),
+  getImportPreview: (batchId: number) =>
+    req<ImportPreview>(`/imports/${batchId}/preview`),
+  commitImport: (batchId: number, body: CommitInput) =>
+    req<{ batch_id: number; status: string }>(`/imports/${batchId}/commit`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rollbackImport: (batchId: number, force: boolean) =>
+    req<{ ok: boolean; batch_id: number; deleted_records: number }>(
+      `/imports/${batchId}/rollback`,
+      { method: "POST", body: JSON.stringify({ force }) },
+    ),
+  errorReportUrl: (batchId: number) => `/imports/${batchId}/errors`,
+  templateDownload: (fmt: string) => api.download(`/templates/${fmt}`, `template.${fmt}`),
+
   download,
 };
+
+// ── SSE 进度流（设计书 §5.5/§6.2）──
+// EventSource 无法带 Bearer 头，故用 fetch + ReadableStream 手动解析帧（对齐 Memora）。
+export function streamImportProgress(
+  batchId: number,
+  onEvent: (type: string, data: ProgressEvent) => void,
+): { close: () => void } {
+  const controller = new AbortController();
+  void (async () => {
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/imports/${batchId}/progress`, {
+        headers: { ...authHeaders() },
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (!controller.signal.aborted) onEvent("error", { type: "error", message: String(e) });
+      return;
+    }
+    if (!res.ok || !res.body) {
+      if (!controller.signal.aborted)
+        onEvent("error", { type: "error", message: `进度流连接失败（HTTP ${res.status}）` });
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let eventType = "message";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length === 0) continue; // 心跳（: ping）
+          try {
+            const data = JSON.parse(dataLines.join("\n")) as ProgressEvent;
+            onEvent(eventType, data);
+          } catch {
+            /* 忽略坏帧 */
+          }
+        }
+      }
+    } catch {
+      /* 流中断：调用方靠轮询兜底 */
+    }
+  })();
+  return { close: () => controller.abort() };
+}

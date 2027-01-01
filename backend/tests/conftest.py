@@ -30,4 +30,7 @@ def env(tmp_path, monkeypatch):
         yield SimpleNamespace(
             client=client, app=app, token=app.state.auth_token, data_dir=tmp_path
         )
+    from app.infra.events import bus
+
+    bus.clear()  # 清理跨用例的 SSE 订阅残留
     db.reset_engine()

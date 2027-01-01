@@ -1,7 +1,7 @@
 """全局配置 — 环境变量驱动。
 
 设计书 §13：数据目录 ~/.distill-collector/（data.db + uploads/ + exports/ + logs/）。
-设计书 §7.2：sidecar 绑 127.0.0.1，端口 0 = 随机（生产）；开发模式固定 8700 供 Vite 代理。
+设计书 §7.2：sidecar 绑 127.0.0.1，端口 0 = 随机（生产）；开发模式可用 DISTILL_PORT=8710 固定端口供 Vite 代理。
 """
 from __future__ import annotations
 
