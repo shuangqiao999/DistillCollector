@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass
 
@@ -50,7 +51,11 @@ class CollectOptions:
 
 
 # 进行中的收集：project_id → 取消事件（stop 用）
+# 审查第 2 轮 M4：同步路由跑在 anyio 线程池，check-then-set 非原子
+# （检查与 set 之间隔着 DB 查询 + keyring I/O），真并发可双重启动
+# → 重复调用教师 API（真金白银）。启动占位统一走带锁的原子操作。
 _active_collections: dict[int, asyncio.Event] = {}
+_active_lock = threading.Lock()
 
 
 def is_collection_active(project_id: int) -> bool:
@@ -180,7 +185,11 @@ async def _run_collection(
                     session.commit()
 
                     outcome = "failed"
-                    for attempt_no in range(1, opts.max_retries + 1):
+                    # 审查第 2 轮 M3：max_retries=0（API 或环境变量误配）时
+                    # range(1,1) 为空 → 记录永久卡 running 且不计任何状态。
+                    # 重试次数按「至少尝试 1 次」处理。
+                    attempts = max(1, opts.max_retries)
+                    for attempt_no in range(1, attempts + 1):
                         t0 = time.monotonic()
                         try:
                             text, raw = await client.complete(sysp, prompt)
@@ -231,7 +240,7 @@ async def _run_collection(
                                 return
                             rec.attempt_count += 1
                             rec.updated_at = utcnow()
-                            if not e.retryable or attempt_no >= opts.max_retries:
+                            if not e.retryable or attempt_no >= attempts:
                                 rec.status = "failed"
                                 rec.error_message = str(e)[:ERROR_CHARS]
                                 session.add(rec)
@@ -301,7 +310,11 @@ async def _run_collection(
             project_id, counters["success"], counters["failed"], cancelled,
         )
     finally:
-        _active_collections.pop(project_id, None)
+        # 身份校验（审查第 2 轮 M4）：只移除本协程注册的 event——
+        # 若先结束者的 pop 误删后注册任务的 event，stop 将停不掉仍在运行的任务
+        with _active_lock:
+            if _active_collections.get(project_id) is cancel_event:
+                del _active_collections[project_id]
 
 
 def start_collection(
@@ -362,14 +375,26 @@ def start_collection(
             raise CollectServiceError(409, "没有待收集（pending）的记录")
         api_key = secrets.get_api_key(project_id)
         cancel_event = asyncio.Event()
-        _active_collections[project_id] = cancel_event
+        # 审查第 2 轮 M4：权威占位收敛为带锁原子操作（置于所有 DB/keyring
+        # I/O 之后，最小化持锁时间）；前面的检查仅作快速路径。
+        with _active_lock:
+            if project_id in _active_collections:
+                raise CollectServiceError(409, "该项目已有收集任务在运行")
+            _active_collections[project_id] = cancel_event
 
-    runner.submit_coro(
-        lambda publish: _run_collection(
-            project_id, ids, opts, api_key, cancel_event, publish, transport
-        ),
-        channel=f"collect:{project_id}",
-    )
+    try:
+        runner.submit_coro(
+            lambda publish: _run_collection(
+                project_id, ids, opts, api_key, cancel_event, publish, transport
+            ),
+            channel=f"collect:{project_id}",
+        )
+    except Exception:
+        # 入队失败：释放占位，避免项目被「幽灵收集」永久锁死
+        with _active_lock:
+            if _active_collections.get(project_id) is cancel_event:
+                del _active_collections[project_id]
+        raise
     return {"project_id": project_id, "queued": len(ids)}
 
 

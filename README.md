@@ -56,6 +56,9 @@ npm run build
 ## 打包桌面版（Windows）
 
 ```powershell
+# 首次：安装打包依赖（PyInstaller）
+.venv\Scripts\pip install -e "backend[dev,packaging]"
+
 # 一键：前端 → PyInstaller onedir → Tauri resources → NSIS 安装包
 powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 # 产物：src-tauri\target\release\bundle\nsis\*.exe

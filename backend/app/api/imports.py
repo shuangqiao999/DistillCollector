@@ -131,20 +131,27 @@ def commit_import(batch_id: int, body: CommitRequest):
             batch = session.get(ImportBatch, batch_id)
             if batch is None:
                 raise ImportServiceError(404, "批次不存在")
-            if import_service.is_commit_active(batch_id):
+            # 审查第 2 轮 M1：submit 前原子占位（消除检查→任务启动的 TOCTOU；
+            # 占位失败即 409，任务结束时由 run_commit 释放）
+            if not import_service.try_begin_commit(batch_id):
                 raise ImportServiceError(409, "批次正在入库中，请勿重复提交")
-            prepare_commit_check(
-                batch, body.mapping, body.dedup_policy, body.error_policy
-            )
-            runner.submit(
-                import_service.run_commit,
-                batch_id,
-                body.mapping,
-                body.dedup_policy,
-                body.error_policy,
-                body.max_prompt_chars or config.max_prompt_chars,
-                channel=f"import:{batch_id}",
-            )
+            try:
+                prepare_commit_check(
+                    batch, body.mapping, body.dedup_policy, body.error_policy
+                )
+                runner.submit(
+                    import_service.run_commit,
+                    batch_id,
+                    body.mapping,
+                    body.dedup_policy,
+                    body.error_policy,
+                    body.max_prompt_chars or config.max_prompt_chars,
+                    channel=f"import:{batch_id}",
+                )
+            except Exception:
+                # 入队失败：释放占位，避免批次被「幽灵入库」永久锁死
+                import_service.end_commit(batch_id)
+                raise
         return {"batch_id": batch_id, "status": "committing"}
     except ImportServiceError as e:
         return _err(e)
@@ -190,7 +197,10 @@ async def import_progress(batch_id: int):
             try:
                 snap = {"id": batch_id, **import_service.get_batch(batch_id)}
             except ImportServiceError:
-                snap = {"id": batch_id, "status": "missing"}
+                # 审查第 2 轮 L1：批次不存在 → 发完 missing 快照即结束。
+                # 该批次不会有任务、没有事件，继续挂起只会泄漏连接与订阅。
+                yield _sse("snapshot", {"id": batch_id, "status": "missing"})
+                return
             yield _sse("snapshot", snap)
             while True:
                 try:

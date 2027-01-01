@@ -22,6 +22,8 @@ dev = [
 ]
 # 系统密钥库（设计书 §10：API Key 优先存 keyring）；缺失时降级本地文件
 keyring = ["keyring>=25.0"]
+# 桌面打包（scripts/build_desktop.ps1 的 PyInstaller 步骤）
+packaging = ["pyinstaller>=6"]
 
 [build-system]
 requires = ["hatchling"]

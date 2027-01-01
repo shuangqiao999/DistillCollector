@@ -31,7 +31,9 @@ router = APIRouter(tags=["collect"])
 class CollectRequest(BaseModel):
     concurrency: int | None = Field(default=None, ge=1, le=64)
     qps: float | None = Field(default=None, ge=0)
-    max_retries: int | None = Field(default=None, ge=0, le=10)
+    # 审查第 2 轮 M3：0 会让重试循环为空（服务层已兜底至少 1 次，
+    # API 层直接拒绝更清晰）
+    max_retries: int | None = Field(default=None, ge=1, le=10)
     timeout_s: float | None = Field(default=None, gt=0, le=600)
     only_failed: bool = False  # True = 仅重试 failed 记录（重置 pending 后收集）
 
@@ -94,16 +96,23 @@ def collect_status(project_id: int):
     from sqlmodel import Session, func, select
 
     from ..infra.db import get_engine
-    from ..models.tables import PromptRecord
+    from ..models.tables import Project, PromptRecord
 
-    with Session(get_engine()) as s:
-        by_status = dict(
-            s.exec(
-                select(PromptRecord.status, func.count())
-                .where(PromptRecord.project_id == project_id)
-                .group_by(PromptRecord.status)
-            ).all()
-        )
+    # 审查第 2 轮 L6：项目不存在 → 404（与其他收集端点语义一致，
+    # 前端可据此区分「项目没了」与「没有记录」）
+    try:
+        with Session(get_engine()) as s:
+            if s.get(Project, project_id) is None:
+                raise CollectServiceError(404, "项目不存在")
+            by_status = dict(
+                s.exec(
+                    select(PromptRecord.status, func.count())
+                    .where(PromptRecord.project_id == project_id)
+                    .group_by(PromptRecord.status)
+                ).all()
+            )
+    except CollectServiceError as e:
+        return _err(e)
     return {
         "active": collect_service.is_collection_active(project_id),
         "by_status": by_status,

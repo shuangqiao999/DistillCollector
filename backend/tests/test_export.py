@@ -67,12 +67,21 @@ def do_export(env, pid: int, body: dict | None = None) -> dict:
 
 
 def test_pii_mask() -> None:
-    text = "联系电话 13812345678，邮箱 a.b@example.com，身份证 11010119900307123X"
+    # 110101199003071233 为校验位合法的身份证号（GB 11643 模 11 校验）
+    text = "联系电话 13812345678，邮箱 a.b@example.com，身份证 110101199003071233"
     res = scan_and_filter(text, "mask")
     assert res.total_hits == 3
     assert res.hits == {"email": 1, "id_card": 1, "phone": 1}
     assert "[PHONE]" in res.text and "[EMAIL]" in res.text and "[ID_CARD]" in res.text
     assert "13812345678" not in res.text
+
+
+def test_pii_id_card_checksum_rejects_false_positive() -> None:
+    """审查第 2 轮 L3：18 位订单号/流水号（校验位不合法）不得标记为身份证。"""
+    res = scan_and_filter("订单 99999919900307123X 已发货", "mask")
+    assert res.hits.get("id_card") is None
+    # 已知局限（docstring 已述）：18 位数字仍会被银行卡模式兜住 → drop 有误杀风险
+    assert res.hits.get("bank_card") == 1
 
 
 def test_pii_bank_card() -> None:

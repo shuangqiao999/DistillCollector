@@ -9,7 +9,7 @@
   设计书 §6.4 的同步报告语义由 GET /api/imports/{id} 承载。
 - 预览期「重复数」= 整行内容重复（此时尚未映射 prompt 列）；
   prompt 级去重在 commit 期按 dedup_policy 执行。
-- 文件级去重：同项目 file_hash 相同（且未回滚）拒绝重复导入。
+- 文件级去重：同项目 file_hash 相同（且批次未回滚/未失败）拒绝重复导入。
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import csv as csv_mod
 import json
 import logging
 import shutil
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import datetime
@@ -48,12 +49,30 @@ ERROR_POLICIES = ("record_and_continue", "fail_fast")
 
 PublishFn = Callable[[dict], None]
 
-# 入库进行中标记（状态机无 committing 态，内存防重复提交；单进程内有效）
+# 入库进行中标记（状态机无 committing 态，内存防重复提交；单进程内有效）。
+# 审查第 2 轮 M1：check-then-add 存在 TOCTOU（API 检查与任务启动之间隔着
+# 线程池排队，窗口可达秒级）→ 改为带锁的原子 try_begin_commit，API 在
+# submit 之前占位，任务结束时释放。
 _active_commits: set[int] = set()
+_commits_lock = threading.Lock()
 
 
 def is_commit_active(batch_id: int) -> bool:
     return batch_id in _active_commits
+
+
+def try_begin_commit(batch_id: int) -> bool:
+    """原子占位：已有入库任务则返回 False（调用方应 409）。"""
+    with _commits_lock:
+        if batch_id in _active_commits:
+            return False
+        _active_commits.add(batch_id)
+        return True
+
+
+def end_commit(batch_id: int) -> None:
+    with _commits_lock:
+        _active_commits.discard(batch_id)
 
 
 class ImportServiceError(Exception):
@@ -185,12 +204,14 @@ def create_import(
             )
 
         fh = file_hash(content) if content is not None else file_hash_path(src)  # type: ignore[arg-type]
-        # 文件级去重（设计书 §4.3）
+        # 文件级去重（设计书 §4.3）：parsing/preview/committed 拦截重复导入；
+        # rolled_back（已撤销）与 failed（导入未成功，审查第 2 轮 M5 恢复路径）
+        # 放行，允许用户重新导入同一文件。
         existing = session.exec(
             select(ImportBatch).where(
                 ImportBatch.project_id == project_id,
                 ImportBatch.file_hash == fh,
-                ImportBatch.status != "rolled_back",
+                ImportBatch.status.notin_(["rolled_back", "failed"]),  # type: ignore[attr-defined]
             )
         ).first()
         if existing is not None:
@@ -424,14 +445,17 @@ def run_commit(
     max_prompt_chars: int,
     publish: PublishFn,
 ) -> None:
-    """阶段二：流式入库（后台任务）。映射校验失败/中断 → status=failed。"""
-    _active_commits.add(batch_id)
+    """阶段二：流式入库（后台任务）。映射校验失败/中断 → status=failed。
+
+    防重占位由 API 层在 submit 前 try_begin_commit 完成（审查第 2 轮 M1：
+    消除「API 检查 → 任务启动」之间的 TOCTOU）；本函数只负责确保释放。
+    """
     try:
         _run_commit_inner(
             batch_id, mapping_raw, dedup_policy, error_policy, max_prompt_chars, publish
         )
     finally:
-        _active_commits.discard(batch_id)
+        end_commit(batch_id)
 
 
 def _run_commit_inner(
@@ -580,6 +604,14 @@ def _run_commit_inner(
             _fail_batch(session, batch, f"入库中断: {e}")
             publish({"type": "failed", "message": f"入库中断: {e}"})
             return
+        except Exception as e:  # noqa: BLE001
+            # 审查第 2 轮 M1 补强：UNIQUE 冲突等意外异常不得让批次滞留
+            # preview / 任务无声死亡（runner 只会发「内部错误」SSE）。
+            logger.exception("入库意外异常 batch=%s", batch_id)
+            session.rollback()
+            _fail_batch(session, batch, f"入库失败: {e}")
+            publish({"type": "failed", "message": f"入库失败: {e}"})
+            return
 
         if buffer:
             session.add_all(buffer)
@@ -648,6 +680,11 @@ def rollback_import(batch_id: int, force: bool = False) -> dict:
         if batch.status not in ("committed", "failed", "preview"):
             # parsing/committing 进行中不可回滚（避免与后台任务竞争）
             raise ImportServiceError(409, f"当前状态 {batch.status} 不可回滚")
+        # 审查第 2 轮 M2：commit 进行期间状态仍为 preview，必须额外拦截，
+        # 否则「回滚删除记录 → commit 任务继续插入并覆写 committed」
+        # 会产生已回滚批次却含孤儿记录的不一致。
+        if is_commit_active(batch_id):
+            raise ImportServiceError(409, "批次正在入库中，请稍后再回滚")
 
         stmt = select(PromptRecord).where(PromptRecord.batch_id == batch_id)
         if not force:
@@ -666,6 +703,24 @@ def rollback_import(batch_id: int, force: bool = False) -> dict:
         session.commit()
         logger.info("批次回滚 batch=%s deleted=%s force=%s", batch_id, deleted, force)
         return {"ok": True, "batch_id": batch_id, "deleted_records": deleted}
+
+
+# ── 启动恢复（审查第 2 轮 M5）──
+
+
+def recover_interrupted_batches() -> int:
+    """进程中断（如桌面模式退出走 os._exit）会把批次遗留在 parsing 态：
+    不可 commit（须 preview）、不可回滚、同文件再导入被文件级去重 409 拦截，
+    形成死状态。启动时统一置 failed 并写原因 sidecar，恢复可导入性。"""
+    with Session(get_engine()) as session:
+        batches = session.exec(
+            select(ImportBatch).where(ImportBatch.status == "parsing")
+        ).all()
+        for b in batches:
+            _fail_batch(
+                session, b, "上次运行中断（解析未完成），请重新导入该文件"
+            )
+        return len(batches)
 
 
 # ── 查询辅助 ──

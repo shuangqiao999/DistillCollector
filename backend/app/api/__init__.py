@@ -28,6 +28,7 @@ from ..config import config
 from ..infra.db import get_engine
 from ..infra.tasks import runner
 from ..services.collect_service import recover_interrupted
+from ..services.import_service import recover_interrupted_batches
 from . import projects, system
 from .collect import CollectServiceError, router as collect_router
 from .exports import ExportServiceError, router as exports_router
@@ -131,6 +132,16 @@ def create_app() -> FastAPI:
         runner.attach(asyncio.get_running_loop())  # 后台任务进度回发
         # 重启恢复（设计书 §8.2）：running → pending，信息供前端提示
         app.state.recovery = recover_interrupted()
+        # 审查第 2 轮 M5：中断遗留的 parsing 批次置 failed（否则永久卡死，
+        # 且阻断同文件重新导入）
+        try:
+            batches_reset = recover_interrupted_batches()
+        except Exception:  # noqa: BLE001 — 恢复失败不阻断启动
+            logger.exception("批次启动恢复失败")
+            batches_reset = 0
+        if batches_reset:
+            logger.info("启动恢复：%s 个 parsing 批次置为 failed", batches_reset)
+            app.state.recovery = {**app.state.recovery, "batches_reset": batches_reset}
         yield
         runner.shutdown(wait=False)
 

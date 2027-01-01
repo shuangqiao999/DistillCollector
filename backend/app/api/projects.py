@@ -5,7 +5,7 @@ api_key 只写不读回（响应永不包含，存储见 infra/secrets.py）。
 """
 from __future__ import annotations
 
-from pathlib import Path
+import shutil
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -13,6 +13,8 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from ..config import config
+from ..domain.teacher_clients import normalize_endpoint
 from ..infra import secrets
 from ..infra.db import get_session
 from ..models.tables import (
@@ -117,7 +119,7 @@ def create_project(body: ProjectCreate, session: Session = Depends(get_session))
         name=name,
         description=body.description,
         teacher_model=body.teacher_model,
-        teacher_endpoint=body.teacher_endpoint,
+        teacher_endpoint=normalize_endpoint(body.teacher_endpoint),
         student_model=body.student_model,
     )
     session.add(p)
@@ -142,7 +144,19 @@ def patch_project(
     for field_name in ("name", "description", "teacher_model", "teacher_endpoint"):
         v = getattr(body, field_name)
         if v is not None:
-            setattr(p, field_name, v.strip() if field_name == "name" else v)
+            if field_name == "name":
+                # 审查第 2 轮 L5：strip 后为空与 POST 的 422 语义对齐
+                v = v.strip()
+                if not v:
+                    raise HTTPException(status_code=422, detail="项目名称不能为空")
+                setattr(p, field_name, v)
+            elif field_name == "teacher_endpoint":
+                # 审查第 2 轮 L4：无 scheme 端点（如 localhost:11434/api/chat）
+                # 会让 urlparse 误判，收集时抛未分类异常 → 保存时补全 http://
+                v = v.strip()
+                setattr(p, field_name, normalize_endpoint(v))
+            else:
+                setattr(p, field_name, v)
     if body.student_model is not None:
         p.student_model = body.student_model
     if body.api_key is not None:
@@ -178,31 +192,24 @@ def delete_project(project_id: int, session: Session = Depends(get_session)) -> 
     batches = session.exec(
         select(ImportBatch).where(ImportBatch.project_id == project_id)
     ).all()
-    for b in batches:
-        try:
-            Path(b.stored_path).unlink(missing_ok=True)
-        except OSError:
-            pass
-        if b.error_report_path:
-            try:
-                Path(b.error_report_path).unlink(missing_ok=True)
-            except OSError:
-                pass
     batches_deleted = len(batches)
     session.exec(sa_delete(ImportBatch).where(ImportBatch.project_id == project_id))
 
     exports = session.exec(
         select(ExportJob).where(ExportJob.project_id == project_id)
     ).all()
-    for job in exports:
-        for path in (job.output_path, job.manifest_path):
-            if path:
-                try:
-                    Path(path).unlink(missing_ok=True)
-                except OSError:
-                    pass
     exports_deleted = len(exports)
     session.exec(sa_delete(ExportJob).where(ExportJob.project_id == project_id))
+
+    # 文件清理（审查第 2 轮 L7）：原实现对 output_path（目录）用 Path.unlink
+    # 抛 IsADirectoryError 被吞 → 导出 JSONL 全部残留；preview sidecar 也
+    # 从不清理。改为目录级 rmtree：uploads/{pid}（留存文件/预览/错误报告）
+    # 与 exports/{pid}（产物/manifest）整体移除。
+    for d in (
+        config.uploads_dir / str(project_id),
+        config.exports_dir / str(project_id),
+    ):
+        shutil.rmtree(d, ignore_errors=True)
 
     secrets.delete_api_key(project_id)
     session.delete(p)

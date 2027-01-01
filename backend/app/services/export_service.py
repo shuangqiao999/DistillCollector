@@ -376,13 +376,16 @@ def run_export(
     job_id: int, project_id: int, filters: ExportFilters, publish
 ) -> None:
     """后台导出任务（线程池）：门禁 → 划分 → 写文件 → manifest。"""
-    out_dir = _export_dir(project_id, job_id)
     session = Session(get_engine())
+    out_dir: Path | None = None
     try:
         job = session.get(ExportJob, job_id)
         project = session.get(Project, project_id)
         if job is None or project is None:
             return
+        # 审查第 2 轮 M6：目录构建纳入保护（mkdir 失败也走 _fail，
+        # 不让 job 永久停留 running）
+        out_dir = _export_dir(project_id, job_id)
         teacher_model = project.teacher_model
         teacher_endpoint = project.teacher_endpoint
         project_name = project.name
@@ -398,10 +401,12 @@ def run_export(
                     ),
                     encoding="utf-8",
                 )
+                manifest_rel = str(out_dir / "manifest.json")
             except OSError:
-                pass
+                manifest_rel = None
             job.status = "failed"
-            job.manifest_path = str(out_dir / "manifest.json")
+            if manifest_rel:
+                job.manifest_path = manifest_rel
             session.add(job)
             session.commit()
             publish({"type": "failed", "message": message})
@@ -478,7 +483,16 @@ def run_export(
                 "batches": batches_info,
                 "files": file_entries,
                 "total_rows": len(rows),
-                "dataset_sha256": file_entries[0]["sha256"] if file_entries else None,
+                # 审查第 2 轮 L7：split 模式下原值只是第一个分片（train）的
+                # 哈希，字段名却暗示整个数据集 → 改为对全部分片哈希的聚合值
+                # （分片顺序固定，可复现）；单文件模式保持原语义。
+                "dataset_sha256": (
+                    hashlib.sha256(
+                        "".join(f["sha256"] for f in file_entries).encode("utf-8")
+                    ).hexdigest()
+                    if file_entries and filters.split_enabled()
+                    else (file_entries[0]["sha256"] if file_entries else None)
+                ),
             }
             manifest_path = out_dir / "manifest.json"
             manifest_path.write_text(
@@ -507,6 +521,12 @@ def run_export(
             _fail(e.detail)
         except OSError as e:
             _fail(f"文件写入失败: {e}")
+        except Exception as e:  # noqa: BLE001
+            # 审查第 2 轮 M6：SQLAlchemy OperationalError、门禁代码 bug 等
+            # 未列举异常此前会穿透到 runner（只发「内部错误」SSE），
+            # job 永久停留 running——前端轮询看不到失败、无 error 可读。
+            logger.exception("导出意外异常 job=%s", job_id)
+            _fail(f"导出失败: {e}")
     finally:
         session.close()
 

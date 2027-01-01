@@ -16,6 +16,12 @@ try {
 } finally { Pop-Location }
 
 Write-Host "==> [2/4] 后端 PyInstaller onedir 打包" -ForegroundColor Cyan
+# 预检 PyInstaller（backend[packaging] 可选组）：缺失时给出明确安装指引
+# （不做 stderr 重定向——ErrorActionPreference=Stop 下原生命令 2>&1 会误抛）
+& $py -c "import PyInstaller"
+if ($LASTEXITCODE -ne 0) {
+    throw "未安装 PyInstaller。请先运行：$py -m pip install -e `"backend[dev,packaging]`""
+}
 Push-Location $root
 try {
     # --distpath/--workpath 显式指定，避免与前端 dist/ 冲突

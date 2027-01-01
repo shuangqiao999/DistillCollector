@@ -23,6 +23,20 @@ from ..config import config
 logger = logging.getLogger("distill.teacher")
 
 
+def normalize_endpoint(endpoint: str) -> str:
+    """端点规范化（审查第 2 轮 L4）：缺 scheme 时补全 http://。
+
+    urlparse 对无 scheme 端点行为怪异：`localhost:11434/x` 把 "localhost"
+    当 scheme（netloc 为空），`127.0.0.1:11434/x` 整体落入 path——两者都会
+    让 httpx 抛出非 TeacherAPIError 的未分类异常（绕过重试分类，记录以
+    「内部错误」失败）。保存项目时与客户端构造时双重兜底。
+    """
+    e = (endpoint or "").strip()
+    if e and "://" not in e:
+        e = "http://" + e
+    return e
+
+
 class TeacherAPIError(Exception):
     """教师模型调用错误。retryable=False 表示重试无意义（4xx 配置类错误）。"""
 
@@ -190,7 +204,7 @@ class OllamaClient:
 def is_ollama_native(endpoint: str) -> bool:
     """端点路径以 /api/chat 或 /api/generate 结尾 → Ollama 原生协议。"""
     try:
-        path = urlparse((endpoint or "").strip()).path.lower().rstrip("/")
+        path = urlparse(normalize_endpoint(endpoint)).path.lower().rstrip("/")
     except ValueError:
         return False
     return path.endswith("/api/chat") or path.endswith("/api/generate")
@@ -204,6 +218,7 @@ def make_teacher_client(
     transport: httpx.BaseTransport | None = None,
 ) -> OpenAICompatClient | OllamaClient:
     """按端点形态选择客户端（审查报告 §2 决策：Ollama 原生 + OpenAI 兼容）。"""
+    endpoint = normalize_endpoint(endpoint)  # 审查第 2 轮 L4：构造期兜底
     if is_ollama_native(endpoint):
         return OllamaClient(endpoint, model, api_key, timeout_s, transport)
     return OpenAICompatClient(endpoint, model, api_key, timeout_s, transport)

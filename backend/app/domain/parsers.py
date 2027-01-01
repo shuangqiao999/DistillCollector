@@ -54,6 +54,11 @@ def detect_encoding(path: Path, sample_bytes: int = 65536) -> str:
     chardet 对中文 GBK 文本置信度天然偏低（~0.1），不能作硬阈值；
     改用「能否成功解码」验证候选编码。utf-8 严格自同步，GBK 中文
     几乎不可能恰好是合法 utf-8，故先验证 utf-8。
+
+    校验用增量解码器（final=False）：采样边界恰好截断多字节字符时，
+    尾部不完整序列被缓冲而非报错——若用严格 decode，>64KB 的无 BOM
+    UTF-8 中文文件有约 2/3 概率因边界截断而误判为 gb18030/latin-1，
+    整文件乱码静默入库（审查第 2 轮 S1）。中部非法字节仍会正确抛错。
     """
     try:
         with open(path, "rb") as f:
@@ -64,9 +69,9 @@ def detect_encoding(path: Path, sample_bytes: int = 65536) -> str:
         return "utf-8"
     if sample.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
-    # utf-8 自校验：干净解码即采信
+    # utf-8 自校验：增量解码容忍尾部截断，干净即采信
     try:
-        sample.decode("utf-8")
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=False)
         return "utf-8"
     except UnicodeDecodeError:
         pass
@@ -85,7 +90,11 @@ def detect_encoding(path: Path, sample_bytes: int = 65536) -> str:
     for enc in candidates:
         try:
             codecs.lookup(enc)
-            sample.decode(enc)
+        except LookupError:
+            continue
+        try:
+            # 同 utf-8 校验：候选编码也容忍采样尾部截断
+            codecs.getincrementaldecoder(enc)().decode(sample, final=False)
             return enc
         except (LookupError, UnicodeDecodeError):
             continue
@@ -100,7 +109,11 @@ def _open_text(path: Path, encoding: str):
 def _iter_csv(path: Path, encoding: str) -> Iterator[ParsedRow]:
     with _open_text(path, encoding) as f:
         reader = csv.DictReader(f)
-        for i, row in enumerate(reader, start=2):
+        for row in reader:
+            # 审查第 2 轮 L2：用 reader.line_num（物理行号）而非逻辑记录计数
+            # ——含跨行引号字段时两者偏移，错误报告按物理行定位才不误导。
+            # 行号 = 记录结束的物理行（单行记录与表头偏移语义不变）。
+            i = reader.line_num
             data = {k: ("" if v is None else v) for k, v in row.items() if k}
             raw = ",".join(str(v) for v in data.values())
             yield ParsedRow(row_number=i, data=data, raw=raw)
