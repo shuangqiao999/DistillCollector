@@ -18,10 +18,14 @@ dist/
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/
+# 打包时由 build_desktop.ps1 拷入的冻结后端（构建产物，勿入库）
+src-tauri/resources/
 
 # 构建产物
+build/
 backend/build/
 backend/dist/
+backend/distill-version.txt
 installer-output/
 
 # 本地数据与日志

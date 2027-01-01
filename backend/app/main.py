@@ -3,7 +3,7 @@
 桌面模式（DISTILL_HANDSHAKE 指向握手文件）：
   绑 127.0.0.1:0 随机端口 → 写握手文件 {port, pid, token} → 提供服务。
 开发模式：
-  固定 127.0.0.1:8700（Vite 代理目标），无握手文件、鉴权豁免。
+  固定 127.0.0.1:8710（Vite 代理目标），无握手文件、鉴权豁免。
 """
 from __future__ import annotations
 
@@ -70,7 +70,12 @@ def main() -> None:
             }
             handshake_path.write_text(json.dumps(payload), encoding="utf-8")
             try:
-                uvicorn.run(app, fd=sock.fileno(), log_level="info")
+                # 不用 uvicorn.run(fd=…)：其 fd 路径硬编码 socket.AF_UNIX
+                # （Windows Python 无此属性，uvicorn/server.py 的 fd 分支为
+                # Unix 平台设计）。显式传入预绑定 socket——与 Gunicorn worker
+                # 集成同路径，无端口重绑竞态。
+                server = uvicorn.Server(uvicorn.Config(app, log_level="info"))
+                server.run(sockets=[sock])
             finally:
                 try:
                     handshake_path.unlink(missing_ok=True)

@@ -1,0 +1,234 @@
+"""E2E 冒烟：对 PyInstaller 冻结后端跑全链路（设计书 §14 端到端）。
+
+用法（仓库根，先完成 build_desktop.ps1 的前两步）：
+    .venv\\Scripts\\python.exe scripts\\e2e_frozen.py [--exe backend\\dist\\distill-backend\\distill-backend.exe]
+
+流程：
+  1. 以桌面模式拉起冻结 exe（临时数据目录 + 握手文件 + stdin nonce）
+  2. 鉴权验证：无 token 401 / nonce 一次性换 token / 错 nonce 拒绝
+  3. 假教师服务器（OpenAI 兼容，回显 prompt 以覆盖 PII 链路）
+  4. 项目 → 导入 → 收集 → 复核 → 导出 → 产物校验（JSONL/manifest/PII）
+  5. POST /api/shutdown 优雅停机 → 进程退出验证
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+
+PASS = 0
+
+
+def ok(msg: str) -> None:
+    global PASS
+    PASS += 1
+    print(f"  [ok] {msg}")
+
+
+def wait_until(fn, timeout=60.0, interval=0.2):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = fn()
+        if v is not None:
+            return v
+        time.sleep(interval)
+    raise SystemExit("TIMEOUT waiting")
+
+
+# ── 假教师服务器（OpenAI 兼容；回显 prompt 便于 PII 验证）──
+
+class FakeTeacher(BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:  # 静默
+        pass
+
+    def do_POST(self) -> None:
+        if not self.path.endswith("/chat/completions"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        # 取最后一条 user 消息回显 + 固定后缀
+        text = ""
+        for m in reversed(body.get("messages", [])):
+            if m.get("role") == "user":
+                text = m.get("content", "")
+                break
+        payload = {
+            "id": "chatcmpl-fake",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                        "content": f"回答：{text}（教师模拟）"}, "finish_reason": "stop"}],
+        }
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def start_fake_teacher() -> tuple[ThreadingHTTPServer, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeTeacher)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    port = server.server_address[1]
+    return server, f"http://127.0.0.1:{port}/v1"
+
+
+# ── 主流程 ──
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=str(
+        Path(__file__).resolve().parents[1] / "backend" / "dist" / "distill-backend" / "distill-backend.exe"))
+    args = ap.parse_args()
+    exe = Path(args.exe)
+    if not exe.is_file():
+        print(f"未找到冻结后端：{exe}（先运行 build_desktop.ps1 前两步）")
+        return 2
+
+    data_dir = Path(tempfile.mkdtemp(prefix="distill-e2e-"))
+    hs_path = data_dir / "handshake.json"
+    nonce = "e2e-nonce-0123456789abcdef"
+
+    env = {**os.environ,
+           "DISTILL_DATA_DIR": str(data_dir),
+           "DISTILL_HANDSHAKE": str(hs_path),
+           "DISTILL_DESKTOP": "1"}
+
+    print(f"E2E 数据目录: {data_dir}")
+    proc = subprocess.Popen(
+        [str(exe)], env=env, stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(exe.parent))
+    # stdin 首行：nonce + parent_pid（设计书 §7.1）
+    assert proc.stdin is not None
+    proc.stdin.write(f"{nonce} {os.getpid()}\n".encode())
+    proc.stdin.flush()
+    proc.stdin.close()
+
+    try:
+        # 1) 握手文件 → port/token
+        hs = wait_until(lambda: json.loads(hs_path.read_text(encoding="utf-8"))
+                        if hs_path.exists() else None, timeout=60)
+        port, token = hs["port"], hs["token"]
+        ok(f"握手成功 port={port} pid={hs['pid']}")
+        base = f"http://127.0.0.1:{port}"
+        c = httpx.Client(timeout=30)
+
+        # 2) 鉴权验证
+        assert c.get(f"{base}/health").status_code == 200
+        ok("GET /health 免鉴权")
+        assert c.get(f"{base}/api/projects").status_code == 401
+        ok("无 token 访问 API → 401")
+        assert c.get(f"{base}/api/projects",
+                     headers={"Authorization": f"Bearer {token}"}).status_code == 200
+        ok("正确 token → 200")
+        # 后续业务请求统一带 Bearer 头（桌面模式强制鉴权）
+        c.headers["Authorization"] = f"Bearer {token}"
+        r = c.post(f"{base}/api/auth/exchange", json={"nonce": "wrong"})
+        assert r.status_code == 401
+        ok("错误 nonce 换取 token → 401")
+        r = c.post(f"{base}/api/auth/exchange", json={"nonce": nonce})
+        assert r.status_code == 200 and r.json()["token"] == token
+        ok("正确 nonce 一次性换取 token")
+        r = c.post(f"{base}/api/auth/exchange", json={"nonce": nonce})
+        assert r.status_code == 401
+        ok("nonce 重放 → 401（用后即毁）")
+
+        # 3) 假教师 + 全链路
+        teacher, endpoint = start_fake_teacher()
+        p = c.post(f"{base}/api/projects", json={
+            "name": "e2e", "teacher_model": "fake", "teacher_endpoint": endpoint,
+        }).json()["project"]
+        pid = p["id"]
+
+        content = "第一题\n第二题 联系 13812345678\n第三题\n".encode("utf-8")
+        up = c.post(f"{base}/api/projects/{pid}/imports?filename=e2e.txt",
+                    content=content,
+                    headers={"Content-Type": "application/octet-stream"}).json()
+        bid = up["id"]
+        wait_until(lambda: (lambda b: b if b["status"] in ("preview", "failed") else None)(
+            c.get(f"{base}/api/imports/{bid}").json()["batch"]))
+        cm = c.post(f"{base}/api/imports/{bid}/commit", json={
+            "mapping": {}, "dedup_policy": "skip",
+            "error_policy": "record_and_continue"}).json()
+        wait_until(lambda: (lambda b: b if b["status"] in ("committed", "failed") else None)(
+            c.get(f"{base}/api/imports/{bid}").json()["batch"]))
+        b = c.get(f"{base}/api/imports/{bid}").json()["batch"]
+        assert b["status"] == "committed" and b["success_rows"] == 3, b
+        ok(f"导入 committed（{b['success_rows']} 行）")
+
+        c.post(f"{base}/api/projects/{pid}/collect", json={"concurrency": 2})
+        cs = wait_until(lambda: (lambda s: s if not s["active"] else None)(
+            c.get(f"{base}/api/projects/{pid}/collect/status").json()), timeout=120)
+        assert cs["by_status"].get("completed") == 3, cs
+        ok("收集完成 3/3")
+
+        recs = c.get(f"{base}/api/projects/{pid}/records",
+                     params={"status": "completed"}).json()["records"]
+        # 按内容选记录（不依赖列表顺序）：含手机号的记录必须通过复核，
+        # 才能验证导出 PII 脱敏链路；另驳回一条验证门禁剔除。
+        phone_id = next(r["id"] for r in recs if "13812345678" in r["prompt_preview"])
+        other_id = next(r["id"] for r in recs if r["id"] != phone_id)
+        c.patch(f"{base}/api/records/{phone_id}/review", json={"approved": True})
+        c.patch(f"{base}/api/records/{other_id}/review", json={"approved": False})
+        stats = c.get(f"{base}/api/projects/{pid}/review-stats").json()
+        assert stats == {"approved": 1, "rejected": 1, "unreviewed": 1}, stats
+        ok(f"复核标记 {stats}")
+
+        job = c.post(f"{base}/api/projects/{pid}/exports", json={
+            "min_response_chars": 1, "pii_policy": "mask"}).json()
+        jid = job["id"]
+        wait_until(lambda: (lambda j: j if j["status"] != "running" else None)(
+            c.get(f"{base}/api/exports/{jid}").json()), timeout=60)
+        job = c.get(f"{base}/api/exports/{jid}").json()
+        assert job["status"] == "completed" and job["row_count"] == 2, job
+        ok(f"导出 completed（{job['row_count']} 行，驳回剔除生效）")
+
+        jl = c.get(f"{base}/api/exports/{jid}/files/distillation_dataset.jsonl").text
+        lines = [json.loads(l) for l in jl.splitlines() if l.strip()]
+        assert len(lines) == 2
+        assert all(set(r.keys()) == {"messages"} for r in lines)
+        assert "13812345678" not in jl and "[PHONE]" in jl
+        ok("JSONL 格式与 PII mask 验证通过")
+        manifest = c.get(f"{base}/api/exports/{jid}/files/manifest.json").json()
+        assert manifest["total_rows"] == 2
+        assert manifest["gates"]["pii"]["policy_hits"].get("phone", 0) >= 1
+        ok(f"manifest 校验通过（rows={manifest['total_rows']}）")
+
+        teacher.shutdown()
+
+        # 4) 优雅停机
+        r = c.post(f"{base}/api/shutdown",
+                   headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200
+        ok("POST /api/shutdown 已接受")
+        try:
+            code = proc.wait(timeout=10)
+            ok(f"后端进程已退出（code={code}）")
+        except subprocess.TimeoutExpired:
+            print("  [!!] 后端 10s 内未退出")
+            proc.kill()
+            return 1
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        shutil.rmtree(data_dir, ignore_errors=True)
+
+    print(f"\nE2E OK（{PASS} 项检查通过）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
