@@ -219,10 +219,14 @@ def create_import(
             else:
                 dest.write_bytes(content)  # type: ignore[arg-type]
         except OSError as e:
+            # 先写错误 sidecar 再翻状态（同 _fail_batch：避免 failed 可见但 error 不可读）
+            try:
+                _write_preview(batch, {"error": f"文件留存失败: {e}"})
+            except OSError:
+                pass
             batch.status = "failed"
             session.add(batch)
             session.commit()
-            _write_preview(batch, {"error": f"文件留存失败: {e}"})
             raise ImportServiceError(500, f"文件留存失败: {e}") from e
         batch.stored_path = str(dest)
         session.add(batch)
@@ -244,13 +248,15 @@ def _row_key(row_data: dict | str | None) -> str:
 
 
 def _fail_batch(session: Session, batch: ImportBatch, message: str) -> None:
-    batch.status = "failed"
-    session.add(batch)
-    session.commit()
+    # 先写错误 sidecar、再翻状态：消除「failed 已可见但 error 尚不可读」
+    # 的竞态窗口（轮询方会在同一帧读到 status=failed + error=None）。
     try:
         _write_preview(batch, {"error": message})
     except OSError:
         pass
+    batch.status = "failed"
+    session.add(batch)
+    session.commit()
 
 
 def parse_preview(batch_id: int, publish: PublishFn) -> None:

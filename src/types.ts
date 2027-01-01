@@ -130,6 +130,11 @@ export interface RecoveryInfo {
   projects: Record<string, number>;
 }
 
+export interface ReviewMark {
+  approved: boolean;
+  reviewed_at?: string;
+}
+
 export interface RecordBrief {
   id: number;
   batch_id: number | null;
@@ -143,6 +148,7 @@ export interface RecordBrief {
   attempt_count: number;
   source_file: string | null;
   source_row: number | null;
+  review: ReviewMark | null; // null=未抽检
   updated_at: string | null;
 }
 
@@ -169,4 +175,61 @@ export interface RecordsPage {
   total: number;
   limit: number;
   offset: number;
+}
+
+// ── 复核与导出（设计书 §9）──
+
+export interface ReviewStats {
+  approved: number;
+  rejected: number;
+  unreviewed: number;
+}
+
+export interface ExportFiltersInput {
+  min_response_chars?: number;
+  tag?: string;
+  include_unreviewed?: boolean;
+  exclude_rejected?: boolean;
+  dedup_responses?: boolean;
+  pii_policy?: "off" | "mask" | "drop";
+  val_ratio?: number;
+  test_ratio?: number;
+  seed?: number;
+}
+
+export interface GateStats {
+  eligible: number;
+  format_dropped: number;
+  too_short: number;
+  rejected_excluded: number;
+  unreviewed_excluded: number;
+  tag_dropped: number;
+  pii: { policy_hits: Record<string, number>; dropped: number };
+  dedup_removed: number;
+  review: { approved: number; rejected: number; unreviewed: number };
+  final: number;
+}
+
+export interface ExportPreview {
+  gates: GateStats;
+  split: Record<string, number>;
+}
+
+export interface ExportFileEntry {
+  name: string;
+  rows: number;
+  sha256: string;
+}
+
+export interface ExportJob {
+  id: number;
+  project_id: number;
+  status: string; // running / completed / failed
+  row_count: number;
+  output_dir: string;
+  manifest_path: string | null;
+  files: string[];
+  filters: ExportFiltersInput;
+  error: string | null;
+  created_at: string | null;
 }

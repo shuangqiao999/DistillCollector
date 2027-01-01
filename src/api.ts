@@ -2,6 +2,9 @@
 import type {
   AttemptBrief,
   CommitInput,
+  ExportFiltersInput,
+  ExportJob,
+  ExportPreview,
   Health,
   ImportBatch,
   ImportPreview,
@@ -13,6 +16,8 @@ import type {
   RecoveryInfo,
   RecordsPage,
   RecordDetail,
+  ReviewMark,
+  ReviewStats,
   SystemInfo,
 } from "./types";
 
@@ -210,11 +215,18 @@ export const api = {
     ),
   listRecords: (
     projectId: number,
-    params: { status?: string; q?: string; limit?: number; offset?: number },
+    params: {
+      status?: string;
+      q?: string;
+      review?: string;
+      limit?: number;
+      offset?: number;
+    },
   ) => {
     const sp = new URLSearchParams();
     if (params.status) sp.set("status", params.status);
     if (params.q) sp.set("q", params.q);
+    if (params.review) sp.set("review", params.review);
     sp.set("limit", String(params.limit ?? 50));
     sp.set("offset", String(params.offset ?? 0));
     return req<RecordsPage>(`/projects/${projectId}/records?${sp.toString()}`);
@@ -234,6 +246,47 @@ export const api = {
     }),
   recoveryInfo: () => req<RecoveryInfo>("/collection/recovery"),
 
+  // 复核抽检标记（设计书 §9.4）
+  reviewStats: (projectId: number) =>
+    req<ReviewStats>(`/projects/${projectId}/review-stats`),
+  setReview: (recordId: number, approved: boolean | null) =>
+    req<{ record_id: number; review: ReviewMark | null }>(
+      `/records/${recordId}/review`,
+      { method: "PATCH", body: JSON.stringify({ approved }) },
+    ),
+
+  // 导出（设计书 §6.3/§9）
+  previewExport: (projectId: number, filters: ExportFiltersInput) =>
+    req<ExportPreview>(`/projects/${projectId}/exports/preview`, {
+      method: "POST",
+      body: JSON.stringify(filters),
+      headers: { "Content-Type": "application/json" },
+    }),
+  createExport: (projectId: number, filters: ExportFiltersInput) =>
+    req<ExportJob>(`/projects/${projectId}/exports`, {
+      method: "POST",
+      body: JSON.stringify(filters),
+      headers: { "Content-Type": "application/json" },
+    }),
+  listExports: (projectId: number) =>
+    req<{ exports: ExportJob[] }>(`/projects/${projectId}/exports`).then(
+      (r) => r.exports,
+    ),
+  getExport: (jobId: number) => req<ExportJob>(`/exports/${jobId}`),
+  exportFileUrl: (jobId: number, name: string) =>
+    `/exports/${jobId}/files/${encodeURIComponent(name)}`,
+  downloadExportFile: (jobId: number, name: string) =>
+    download(`/exports/${jobId}/files/${encodeURIComponent(name)}`, name),
+  // 读取产物文本（manifest 预览用；不走浏览器下载）
+  getExportFileText: async (jobId: number, name: string): Promise<string> => {
+    const res = await fetch(
+      `${API_BASE}/exports/${jobId}/files/${encodeURIComponent(name)}`,
+      { headers: { ...authHeaders() } },
+    );
+    if (!res.ok) throw new Error(`读取文件失败（HTTP ${res.status}）`);
+    return res.text();
+  },
+
   download,
 };
 
@@ -242,6 +295,12 @@ export const streamImportProgress = (batchId: number, onEvent: SSEHandler) =>
 
 export const streamCollectProgress = (projectId: number, onEvent: SSEHandler) =>
   streamSSE(`/projects/${projectId}/collect/progress`, onEvent);
+
+export const streamExportProgress = (
+  projectId: number,
+  jobId: number,
+  onEvent: SSEHandler,
+) => streamSSE(`/projects/${projectId}/exports/${jobId}/progress`, onEvent);
 
 // ── SSE 进度流（设计书 §5.5/§6.2/§8）──
 // EventSource 无法带 Bearer 头，故用 fetch + ReadableStream 手动解析帧（对齐 Memora）。

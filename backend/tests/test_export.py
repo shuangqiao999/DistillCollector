@@ -265,23 +265,32 @@ def test_export_pii_in_pipeline(env) -> None:
         [
             ("隐私题", "联系我 13812345678 获取答案", None, None),
             ("干净题", "干净的回答", None, None),
+            ("prompt 带手机 13911112222", "普通回答", None, None),
         ],
     )
-    # mask：保留但脱敏
+    # mask：保留但脱敏（prompt 与响应都过滤，§10 防经 prompt 泄露）
     job = do_export(env, pid, {"pii_policy": "mask"})
     lines = (
         Path(job["output_dir"])
         / "distillation_dataset.jsonl"
     ).read_text(encoding="utf-8")
-    assert "[PHONE]" in lines and "13812345678" not in lines
+    assert "[PHONE]" in lines
+    assert "13812345678" not in lines  # 响应中的手机号
+    assert "13911112222" not in lines  # prompt 中的手机号
     manifest = json.loads(
         (Path(job["manifest_path"])).read_text(encoding="utf-8")
     )
-    assert manifest["gates"]["pii"]["policy_hits"]["phone"] == 1
+    assert manifest["gates"]["pii"]["policy_hits"]["phone"] == 2
 
-    # drop：整条剔除
+    # drop：含 PII 的整条剔除（prompt 或响应命中都剔除）
     job2 = do_export(env, pid, {"pii_policy": "drop"})
     assert job2["row_count"] == 1
+    lines2 = (
+        Path(job2["output_dir"])
+        / "distillation_dataset.jsonl"
+    ).read_text(encoding="utf-8")
+    assert "干净的回答" in lines2
+    assert "获取答案" not in lines2 and "普通回答" not in lines2
 
 
 # ── train/val/test 划分（§9.1 隔离，防泄漏）──
@@ -421,6 +430,44 @@ def test_export_respects_review(env) -> None:
     # include_unreviewed=False：已通过的仍保留，驳回的照旧剔除
     job2 = do_export(env, pid, {"include_unreviewed": False})
     assert job2["row_count"] == 1
+
+
+# ── 记录抽检状态筛选（复核页用）──
+
+
+def test_records_review_filter(env) -> None:
+    pid = make_project(env)
+    ids = add_completed(
+        pid, [("甲", "回答甲", None, None), ("乙", "回答乙", None, None), ("丙", "回答丙", None, None)]
+    )
+    env.client.patch(f"/api/records/{ids[0]}/review", json={"approved": True})
+    env.client.patch(f"/api/records/{ids[1]}/review", json={"approved": False})
+
+    def ids_of(**params) -> set[int]:
+        r = env.client.get(
+            f"/api/projects/{pid}/records",
+            params={"status": "completed", **params},
+        )
+        assert r.status_code == 200, r.text
+        return {rec["id"] for rec in r.json()["records"]}
+
+    assert ids_of(review="approved") == {ids[0]}
+    assert ids_of(review="rejected") == {ids[1]}
+    assert ids_of(review="unreviewed") == {ids[2]}
+
+    # brief 携带 review 字段
+    rec = env.client.get(
+        f"/api/projects/{pid}/records", params={"review": "approved"}
+    ).json()["records"][0]
+    assert rec["review"]["approved"] is True
+
+    # 非法值 → 422
+    assert (
+        env.client.get(
+            f"/api/projects/{pid}/records", params={"review": "bad"}
+        ).status_code
+        == 422
+    )
 
 
 # ── SSE 进度（§11 export.progress）──

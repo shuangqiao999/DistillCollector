@@ -205,22 +205,35 @@ def run_gates(
                     stats.tag_dropped += 1
                     continue
 
-            # 门禁 6：PII 过滤
-            pii = scan_and_filter(resp, filters.pii_policy)
-            for k, n in pii.hits.items():
-                stats.pii_hits[k] = stats.pii_hits.get(k, 0) + n
-            if pii.text is None:
+            # 门禁 6：PII 过滤 — 数据集内全部文本（prompt/system/响应）都脱敏，
+            # 防止敏感信息经 prompt 字段泄露（设计书 §10 隐私数据）。
+            masked: dict[str, str | None] = {
+                "prompt": rec.prompt_text,
+                "system": rec.system_prompt,
+                "response": resp,
+            }
+            pii_drop = False
+            for name, value in list(masked.items()):
+                if not value:
+                    continue
+                res = scan_and_filter(value, filters.pii_policy)
+                for k, n in res.hits.items():
+                    stats.pii_hits[k] = stats.pii_hits.get(k, 0) + n
+                if res.text is None:
+                    pii_drop = True
+                    break
+                masked[name] = res.text
+            if pii_drop:
                 stats.pii_dropped += 1
                 continue
-            resp = pii.text
 
             rows.append(
                 ExportRow(
                     record_id=rec.id or 0,
                     batch_id=rec.batch_id,
-                    prompt_text=rec.prompt_text,
-                    system_prompt=rec.system_prompt,
-                    teacher_response=resp,
+                    prompt_text=masked["prompt"] or rec.prompt_text,
+                    system_prompt=masked["system"],
+                    teacher_response=masked["response"] or resp,
                 )
             )
 
@@ -375,10 +388,8 @@ def run_export(
         project_name = project.name
 
         def _fail(message: str) -> None:
-            job.status = "failed"
-            job.manifest_path = str(out_dir / "manifest.json")
-            session.add(job)
-            session.commit()
+            # 先写 manifest sidecar、再翻状态（同导入 _fail_batch：避免
+            # failed 可见但 error 尚不可读的竞态窗口）
             try:
                 (out_dir / "manifest.json").write_text(
                     json.dumps(
@@ -389,6 +400,10 @@ def run_export(
                 )
             except OSError:
                 pass
+            job.status = "failed"
+            job.manifest_path = str(out_dir / "manifest.json")
+            session.add(job)
+            session.commit()
             publish({"type": "failed", "message": message})
 
         try:

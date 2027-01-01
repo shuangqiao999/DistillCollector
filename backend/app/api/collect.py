@@ -119,6 +119,9 @@ def list_records(
     status: str = Query("", description="按状态筛选（pending/running/completed/failed/skipped）"),
     q: str = Query("", description="prompt 子串搜索"),
     batch_id: int | None = Query(None),
+    review: str = Query(
+        "", description="按抽检状态筛选（approved/rejected/unreviewed）"
+    ),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
@@ -128,6 +131,7 @@ def list_records(
             status=status or None,
             q=q or None,
             batch_id=batch_id,
+            review=review or None,
             limit=limit,
             offset=offset,
         )

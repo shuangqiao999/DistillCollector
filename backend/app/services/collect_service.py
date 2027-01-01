@@ -15,7 +15,7 @@ import logging
 import time
 from dataclasses import dataclass
 
-from sqlalchemy import func, update as sa_update
+from sqlalchemy import func, or_, update as sa_update
 from sqlmodel import Session, select
 
 from ..config import config
@@ -25,6 +25,7 @@ from ..infra import secrets
 from ..infra.db import get_engine
 from ..infra.tasks import runner
 from ..models.tables import CollectionAttempt, Project, PromptRecord, utcnow
+from .export_service import get_review
 
 logger = logging.getLogger("distill.collect")
 
@@ -407,6 +408,7 @@ def recover_interrupted() -> dict:
 
 
 def record_brief(r: PromptRecord) -> dict:
+    rv = get_review(r)
     return {
         "id": r.id,
         "batch_id": r.batch_id,
@@ -420,6 +422,7 @@ def record_brief(r: PromptRecord) -> dict:
         "attempt_count": r.attempt_count,
         "source_file": r.source_file,
         "source_row": r.source_row,
+        "review": rv,  # None=未抽检；{"approved": bool, ...}=已标记
         "updated_at": r.updated_at.isoformat() if r.updated_at else None,
     }
 
@@ -439,16 +442,36 @@ def _like_escape(q: str) -> str:
     return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+REVIEW_FILTERS = ("approved", "rejected", "unreviewed")
+
+
+def _review_cond(review: str):
+    """按抽检状态过滤（metadata_json._review.approved，SQLite JSON1）。"""
+    approved = func.json_extract(PromptRecord.metadata_json, "$._review.approved")
+    valid = func.json_valid(PromptRecord.metadata_json) == 1
+    if review == "approved":
+        return valid & (approved == 1)
+    if review == "rejected":
+        return valid & (approved == 0)
+    # unreviewed：metadata 非法/缺失 或 _review.approved 为 NULL
+    return or_(func.json_valid(PromptRecord.metadata_json) == 0, approved.is_(None))
+
+
 def list_records(
     project_id: int,
     status: str | None = None,
     q: str | None = None,
     batch_id: int | None = None,
+    review: str | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> dict:
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
+    if review and review not in REVIEW_FILTERS:
+        raise CollectServiceError(
+            422, f"review 须为 {'/'.join(REVIEW_FILTERS)}"
+        )
     with Session(get_engine()) as session:
         if session.get(Project, project_id) is None:
             raise CollectServiceError(404, "项目不存在")
@@ -457,6 +480,8 @@ def list_records(
             conds.append(PromptRecord.status == status)
         if batch_id is not None:
             conds.append(PromptRecord.batch_id == batch_id)
+        if review:
+            conds.append(_review_cond(review))
         if q:
             conds.append(
                 PromptRecord.prompt_text.like(f"%{_like_escape(q)}%", escape="\\")
