@@ -166,9 +166,14 @@ def create_import(
     filename: str,
     content: bytes | None = None,
     source_path: str | None = None,
+    inline_parse: bool = False,
 ) -> dict:
     """创建导入批次并启动后台解析。content（web 上传）与 source_path（Tauri
-    本地文件引用）二选一。"""
+    本地文件引用）二选一。
+
+    inline_parse=True：同步解析（不走线程池）——供 AI 出题自动入库等
+    「调用方已在后台线程」的场景，避免占用第二个 worker 与自身互等。
+    """
     limit = config.max_file_mb * 1024 * 1024
     with Session(get_engine()) as session:
         project = session.get(Project, project_id)
@@ -255,7 +260,10 @@ def create_import(
         result = batch_dict(batch)  # 会话内取值（commit 后属性过期，会话关闭即失效）
         batch_id = batch.id or 0
 
-    runner.submit(parse_preview, batch_id, channel=f"import:{batch_id}")
+    if inline_parse:
+        parse_preview(batch_id, lambda _ev: None)
+    else:
+        runner.submit(parse_preview, batch_id, channel=f"import:{batch_id}")
     return result
 
 

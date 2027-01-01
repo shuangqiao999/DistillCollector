@@ -16,6 +16,9 @@ import type {
   ProjectPatchInput,
   ProjectWithStats,
   ProviderPreset,
+  QgenJob,
+  QgenPlan,
+  QgenPlanInput,
   RecoveryInfo,
   RecordsPage,
   RecordDetail,
@@ -329,6 +332,37 @@ export const api = {
     return res.text();
   },
 
+  // AI 出题生成（题集来源扩展：自然语言 → 教师模型出题 → CSV → 自动入库）
+  parseQgenPlan: (projectId: number, requestText: string) =>
+    req<{ plan: QgenPlan }>(`/projects/${projectId}/qgen/parse`, {
+      method: "POST",
+      body: JSON.stringify({ request_text: requestText }),
+      headers: { "Content-Type": "application/json" },
+    }, 90_000).then((r) => r.plan), // 单次 LLM 调用：给足 90s
+  createQgen: (
+    projectId: number,
+    body: {
+      request_text: string;
+      plan: QgenPlanInput;
+      auto_import: boolean;
+      concurrency?: number;
+    },
+  ) =>
+    req<QgenJob>(`/projects/${projectId}/qgen`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json" },
+    }),
+  listQgen: (projectId: number) =>
+    req<{ jobs: QgenJob[] }>(`/projects/${projectId}/qgen`).then((r) => r.jobs),
+  getQgen: (jobId: number) => req<QgenJob>(`/qgen/${jobId}`),
+  cancelQgen: (jobId: number) =>
+    req<{ ok: boolean; job_id: number; status: string }>(`/qgen/${jobId}/cancel`, {
+      method: "POST",
+    }),
+  downloadQgenCsv: (jobId: number) =>
+    api.download(`/qgen/${jobId}/files/questions.csv`, `questions_job${jobId}.csv`),
+
   download,
 };
 
@@ -343,6 +377,12 @@ export const streamExportProgress = (
   jobId: number,
   onEvent: SSEHandler,
 ) => streamSSE(`/projects/${projectId}/exports/${jobId}/progress`, onEvent);
+
+export const streamQgenProgress = (
+  projectId: number,
+  jobId: number,
+  onEvent: SSEHandler,
+) => streamSSE(`/projects/${projectId}/qgen/${jobId}/progress`, onEvent);
 
 // ── SSE 进度流（设计书 §5.5/§6.2/§8）──
 // EventSource 无法带 Bearer 头，故用 fetch + ReadableStream 手动解析帧（对齐 Memora）。

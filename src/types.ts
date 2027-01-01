@@ -300,3 +300,40 @@ export interface ExportJob {
   error: string | null;
   created_at: string | null;
 }
+
+// ── AI 出题生成（题集来源扩展：自然语言 → 教师模型出题 → CSV → 自动入库）──
+
+export interface QgenTopic {
+  name: string;
+  count: number;
+}
+
+export interface QgenPlan {
+  total: number;
+  subject: string;
+  style: string;
+  extra: string;
+  topics: QgenTopic[];
+  difficulty: { 易: number; 中: number; 难: number }; // 相对权重
+}
+
+export type QgenPlanInput = Omit<QgenPlan, "difficulty"> & {
+  difficulty: Record<string, number>;
+};
+
+export interface QgenJob {
+  id: number;
+  project_id: number;
+  status: "running" | "completed" | "cancelled" | "failed";
+  request_text: string; // 原始自然语言需求（留痕）
+  plan: QgenPlan | Record<string, never>;
+  total_planned: number;
+  generated: number;
+  dup_dropped: number;
+  failed_batches: number;
+  model: string;
+  has_csv: boolean;
+  batch_id: number | null; // 自动入库产生的导入批次
+  error: string | null;
+  created_at: string | null;
+}

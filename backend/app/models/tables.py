@@ -116,6 +116,31 @@ class RecordScore(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class QgenJob(SQLModel, table=True):
+    """AI 出题生成任务 — 自然语言需求 → 教师模型分批出题 → CSV →（可选）自动入库。
+
+    request_text 保存用户原始自然语言需求（可追溯：导出 manifest 能回溯到
+    「这批题是哪句话生成的」）。新表由 create_all 自动建（旧库升级无需迁移）。
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="project.id", index=True)
+    request_text: str = ""  # 用户原始自然语言需求（留痕）
+    plan_json: str = "{}"  # 解析/确认后的出题计划（总数/学科/知识点/难度配比）
+    status: str = "running"  # running/completed/cancelled/failed
+    total_planned: int = 0  # 计划生成总数
+    generated: int = 0  # 实际写入 CSV 的题目数（去重后）
+    dup_dropped: int = 0  # 与已有/新生成题目重复被丢弃的数量
+    failed_batches: int = 0  # 生成失败的批次计数（不中断任务）
+    model: str = ""  # 执行出题的模型
+    csv_path: str = ""  # 生成的 CSV 路径（部分完成/取消时保留）
+    batch_id: int | None = Field(
+        default=None, foreign_key="importbatch.id"
+    )  # 自动入库产生的导入批次
+    error: str | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class ExportJob(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="project.id", index=True)

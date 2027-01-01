@@ -55,7 +55,12 @@ class FakeTeacher(BaseHTTPRequestHandler):
 
     裁判识别：用户消息含「评分标准」→ 按题目内容打分（含「第二题」→ 3 分，
     其余 → 9 分），覆盖 auto 自评路径（未配置全局裁判 → 教师当裁判）。
+    AI 出题识别：含「出题需求」→ 解析计划（围栏 JSON）；含「只输出 JSON
+    数组」→ 返回 N 道唯一题目（覆盖自然语言出题全链路）。
     """
+
+    qgen_calls = 0
+    _lock = threading.Lock()
 
     def log_message(self, *args) -> None:  # 静默
         pass
@@ -78,6 +83,35 @@ class FakeTeacher(BaseHTTPRequestHandler):
             q = mq.group(1) if mq else text
             score = 3 if "第二题" in q else 9
             content = json.dumps({"score": score, "reason": "e2e 裁判"})
+        elif "出题需求" in text:  # AI 出题·阶段一：需求解析（围栏 JSON 容错）
+            content = "```json\n" + json.dumps(
+                {
+                    "total": 3,
+                    "subject": "E2E数学",
+                    "style": "填空题",
+                    "extra": "",
+                    "topics": [{"name": "算术", "count": 3}],
+                    "difficulty": {"易": 50, "中": 30, "难": 20},
+                },
+                ensure_ascii=False,
+            ) + "\n```"
+        elif "只输出 JSON 数组" in text:  # AI 出题·阶段二：分批出题
+            with FakeTeacher._lock:
+                FakeTeacher.qgen_calls += 1
+                n_call = FakeTeacher.qgen_calls
+            m = re.search(r"出 (\d+) 道题", text)
+            n = int(m.group(1)) if m else 20
+            content = json.dumps(
+                [
+                    {
+                        "question": f"E2E生成题{n_call}-{i}：计算 {i}+{i}=?",
+                        "difficulty": "易",
+                        "topic": "算术",
+                    }
+                    for i in range(n)
+                ],
+                ensure_ascii=False,
+            )
         else:
             content = f"回答：{text}（教师模拟）"
         payload = {
@@ -265,6 +299,38 @@ def main() -> int:
         sc3 = man3["scoring"]
         assert sc3["judged"] == 0 and sc3["cache_hits"] == 2, sc3
         ok("评分缓存复用：二次导出零裁判调用（cache_hits=2）")
+
+        # 4) AI 出题生成（设计书 §5.8）：解析 → 生成 → 自动入库 → CSV 下载
+        r = c.post(f"{base}/api/projects/{pid}/qgen/parse",
+                   json={"request_text": "生成 3 道数学填空题"})
+        assert r.status_code == 200, r.text
+        plan = r.json()["plan"]
+        assert plan["total"] == 3 and plan["subject"] == "E2E数学", plan
+        ok("AI 出题：需求解析（围栏 JSON 容错 → 结构化计划）")
+
+        r = c.post(f"{base}/api/projects/{pid}/qgen",
+                   json={"request_text": "生成 3 道数学填空题",
+                         "plan": plan, "auto_import": True})
+        assert r.status_code == 202, r.text
+        jid4 = r.json()["id"]
+        job4 = wait_until(lambda: (lambda j: j if j["status"] != "running" else None)(
+            c.get(f"{base}/api/qgen/{jid4}").json()), timeout=60)
+        assert job4 is not None and job4["status"] == "completed", job4
+        assert job4["generated"] == 3, job4
+        assert job4["batch_id"], "自动入库未产生批次"
+        ok("AI 出题：分批生成 + CSV 落盘（generated=3）")
+
+        recs = c.get(f"{base}/api/projects/{pid}/records"
+                     f"?batch_id={job4['batch_id']}&limit=10").json()
+        assert recs["total"] == 3, recs
+        assert all(r0["prompt_preview"].startswith("E2E生成题")
+                   for r0 in recs["records"])
+        ok("AI 出题：自动入库（3 条 pending 记录，走标准导入管线）")
+
+        r = c.get(f"{base}/api/qgen/{jid4}/files/questions.csv")
+        assert r.status_code == 200
+        assert r.text.startswith("question,difficulty,topic"), r.text[:60]
+        ok("AI 出题：CSV 下载（UTF-8 BOM 表头校验）")
 
         teacher.shutdown()
 

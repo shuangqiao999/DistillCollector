@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, streamImportProgress } from "../api";
 import type { ImportBatch, ProgressEvent } from "../types";
 import type { WorkflowPageProps } from "../workflow";
+import QgenModal from "./QgenModal";
 import {
   ConfirmModal,
   EmptyState,
@@ -484,6 +485,7 @@ export default function ImportPage({
   const queryClient = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
   const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null);
+  const [qgenOpen, setQgenOpen] = useState(false);
 
   const batchesQuery = useQuery({
     queryKey: ["imports", project?.id],
@@ -508,6 +510,11 @@ export default function ImportPage({
     void queryClient.invalidateQueries({ queryKey: ["import-preview"] });
     void queryClient.invalidateQueries({ queryKey: ["projects"] });
   }, [queryClient]);
+
+  // AI 出题自动入库完成 → 选中新批次（稳定引用，供 QgenModal effect 依赖）
+  const handleAutoImported = useCallback((batchId: number) => {
+    setSelectedBatchId(batchId);
+  }, []);
 
   const uploadMut = useMutation({
     mutationFn: async (file: File) => {
@@ -541,7 +548,7 @@ export default function ImportPage({
     <div className="flex-1 flex flex-col overflow-hidden">
       <PageHeader
         title="题集导入"
-        desc={`项目：${project.name} · 支持 CSV / TXT / JSONL / JSON（设计书 §5）`}
+        desc={`项目：${project.name} · 上传 CSV / TXT / JSONL / JSON，或用 🪄 AI 出题生成（设计书 §5）`}
       >
         <div className="flex items-center gap-1">
           <span className="text-[11px] text-slate-500 mr-1">模板：</span>
@@ -569,6 +576,13 @@ export default function ImportPage({
           }}
         />
         <button
+          className="btn-ghost"
+          onClick={() => setQgenOpen(true)}
+          title="用自然语言描述需求，教师模型生成题目并自动入库"
+        >
+          🪄 AI 出题
+        </button>
+        <button
           className="btn-primary"
           disabled={uploadMut.isPending}
           onClick={() => fileRef.current?.click()}
@@ -586,7 +600,9 @@ export default function ImportPage({
             <div className="text-xs text-slate-600 px-1 py-4 leading-relaxed">
               暂无批次。
               <br />
-              点击右上角「选择文件导入」上传题集（csv / txt / jsonl / json）。
+              点击右上角「选择文件导入」上传题集（csv / txt / jsonl / json），
+              <br />
+              或「🪄 AI 出题」用一句话生成题集。
             </div>
           )}
           {batches.map((b) => (
@@ -629,6 +645,16 @@ export default function ImportPage({
           />
         )}
       </div>
+
+      {/* AI 出题生成弹窗（自然语言 → 教师模型出题 → 自动入库） */}
+      {qgenOpen && (
+        <QgenModal
+          projectId={project.id}
+          onClose={() => setQgenOpen(false)}
+          showToast={showToast}
+          onAutoImported={handleAutoImported}
+        />
+      )}
     </div>
   );
 }
