@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -145,6 +146,18 @@ def main() -> int:
         r = c.post(f"{base}/api/auth/exchange", json={"nonce": nonce})
         assert r.status_code == 401
         ok("nonce 重放 → 401（用后即毁）")
+
+        # 2b) 冻结前端承载：/ 返回注入 token 的 index.html，静态资源可达
+        page = c.get(f"{base}/")
+        assert page.status_code == 200
+        assert "text/html" in page.headers.get("content-type", "")
+        assert f'window.__DISTILL_TOKEN__="{token}"' in page.text
+        assert 'id="root"' in page.text
+        asset = next(iter(re.findall(r'/assets/[\w./-]+\.js', page.text)), None)
+        assert asset, "index.html 未引用 JS 资源"
+        ar = c.get(f"{base}{asset}")
+        assert ar.status_code == 200 and len(ar.content) > 0
+        ok("冻结前端承载：/ 注入 token + JS 资源可达")
 
         # 3) 假教师 + 全链路
         teacher, endpoint = start_fake_teacher()

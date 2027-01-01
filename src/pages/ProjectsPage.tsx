@@ -32,10 +32,12 @@ const EMPTY_FORM: FormState = {
 
 function ProjectForm({
   initial,
+  hasKey,
   busy,
   onSubmit,
 }: {
   initial: FormState;
+  hasKey: boolean;
   busy: boolean;
   onSubmit: (f: FormState) => void;
 }) {
@@ -98,7 +100,7 @@ function ProjectForm({
           type="password"
           value={form.api_key}
           onChange={set("api_key")}
-          placeholder={initial.api_key ? "••••••（已配置，留空保持不变）" : "sk-..."}
+          placeholder={hasKey ? "••••••（已配置，留空保持不变）" : "sk-..."}
         />
       </div>
       <div>
@@ -298,6 +300,7 @@ export default function ProjectsPage({
                   }
                 : EMPTY_FORM
             }
+            hasKey={!!editing?.has_api_key}
             busy={saveMut.isPending}
             onSubmit={(f) => saveMut.mutate(f)}
           />

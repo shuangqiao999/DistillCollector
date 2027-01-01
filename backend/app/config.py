@@ -24,6 +24,14 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "")
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
 @dataclass
 class Config:
     """运行期配置单例（测试可 monkeypatch 字段）。"""
@@ -67,11 +75,11 @@ class Config:
         default_factory=lambda: _int_env("DISTILL_COLLECT_MAX_RETRIES", 3)
     )
     collect_request_timeout_s: float = field(
-        default_factory=lambda: float(os.environ.get("DISTILL_COLLECT_TIMEOUT_S", "120"))
+        default_factory=lambda: _float_env("DISTILL_COLLECT_TIMEOUT_S", 120.0)
     )
     # 0 = 不限速（QPS 限流机制始终可用，由收集请求参数开启）
     collect_qps: float = field(
-        default_factory=lambda: float(os.environ.get("DISTILL_COLLECT_QPS", "0"))
+        default_factory=lambda: _float_env("DISTILL_COLLECT_QPS", 0.0)
     )
     # 指数退避基数（秒）：第 n 次重试等待 base * 2^(n-1)
     collect_backoff_base_s: float = 1.0

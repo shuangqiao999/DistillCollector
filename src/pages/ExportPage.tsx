@@ -225,6 +225,19 @@ export default function ExportPage({
   const jobs = exportsQuery.data ?? [];
   const runningJob = jobs.find((j) => j.status === "running");
 
+  // SSE 断线兜底：任务已在列表中出现且不再是 running（轮询感知）但本地
+  // activeJob 仍是 running 时，同步清除进度卡——避免停留在「导出进行中」
+  // 假象。列表尚未包含新任务（jobs 未刷新）时不清除。
+  useEffect(() => {
+    if (activeJob && activeJob.status === "running") {
+      const mine = jobs.find((j) => j.id === activeJob.id);
+      if (mine && mine.status !== "running") {
+        setActiveJob(null);
+        setProgress(null);
+      }
+    }
+  }, [jobs, activeJob]);
+
   const set = <K extends keyof ExportFiltersInput>(key: K, value: ExportFiltersInput[K]) =>
     setFilters((f) => ({ ...f, [key]: value }));
 
@@ -428,7 +441,11 @@ export default function ExportPage({
                             <button
                               key={f}
                               className="btn-ghost !py-0.5 text-[11px]"
-                              onClick={() => api.downloadExportFile(j.id, f)}
+                              onClick={() =>
+                                api
+                                  .downloadExportFile(j.id, f)
+                                  .catch((e: Error) => showToast("err", e.message))
+                              }
                               title={`下载 ${f}`}
                             >
                               ⬇ {f}

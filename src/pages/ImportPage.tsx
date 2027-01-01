@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, streamImportProgress } from "../api";
 import type { ImportBatch, ProgressEvent } from "../types";
@@ -501,11 +501,13 @@ export default function ImportPage({
   const selected =
     batches.find((b) => b.id === selectedBatchId) ?? batches[0] ?? null;
 
-  const invalidate = () => {
+  // useCallback 稳定引用：BatchDetail 的 SSE effect 依赖 onInvalidated，
+  // 若每次渲染重建会导致解析/入库期间进度流反复断连重连。
+  const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["imports"] });
     void queryClient.invalidateQueries({ queryKey: ["import-preview"] });
     void queryClient.invalidateQueries({ queryKey: ["projects"] });
-  };
+  }, [queryClient]);
 
   const uploadMut = useMutation({
     mutationFn: async (file: File) => {
