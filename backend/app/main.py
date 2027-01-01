@@ -77,7 +77,8 @@ def main() -> None:
                 except OSError:
                     pass
     else:
-        uvicorn.run(app, host=config.host, port=config.port or 8700, log_level="info")
+        # 开发模式固定 8710（Vite 代理目标；避开 Memora 的 8700）
+        uvicorn.run(app, host=config.host, port=config.port or 8710, log_level="info")
 
 
 if __name__ == "__main__":

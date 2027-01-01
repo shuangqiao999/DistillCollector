@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from .. import __version__
 from ..config import config
 from ..infra.db import get_engine
-from . import projects
+from . import projects, system
 
 logger = logging.getLogger("distill.api")
 
@@ -150,6 +150,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(projects.router)
+    app.include_router(system.router)
 
     @app.get("/health")
     def health() -> dict:
