@@ -1,4 +1,4 @@
-# DistillCollector 桌面版一键构建（Windows）
+﻿# DistillCollector 桌面版一键构建（Windows）
 #
 # 用法（仓库根）：powershell -ExecutionPolicy Bypass -File scripts\build_desktop.ps1
 # 步骤：前端构建 → PyInstaller onedir → 拷入 Tauri resources → tauri build（NSIS 安装包）
@@ -20,7 +20,8 @@ Write-Host "==> [2/4] 后端 PyInstaller onedir 打包" -ForegroundColor Cyan
 # （不做 stderr 重定向——ErrorActionPreference=Stop 下原生命令 2>&1 会误抛）
 & $py -c "import PyInstaller"
 if ($LASTEXITCODE -ne 0) {
-    throw "未安装 PyInstaller。请先运行：$py -m pip install -e `"backend[dev,packaging]`""
+    $hint = "请先运行: $py -m pip install -e 'backend[dev,packaging]'"
+    throw "未安装 PyInstaller。$hint"
 }
 Push-Location $root
 try {
