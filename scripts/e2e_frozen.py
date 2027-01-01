@@ -119,6 +119,13 @@ class FakeTeacher(BaseHTTPRequestHandler):
             "object": "chat.completion",
             "choices": [{"index": 0, "message": {"role": "assistant",
                         "content": content}, "finish_reason": "stop"}],
+            # usage 上报：验证 token 用量计量链路（参照 Memora v0.14.0）
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            },
         }
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
@@ -236,6 +243,15 @@ def main() -> int:
             c.get(f"{base}/api/projects/{pid}/collect/status").json()), timeout=120)
         assert cs["by_status"].get("completed") == 3, cs
         ok("收集完成 3/3")
+
+        # Token 用量计量（参照 Memora v0.14.0）：3 次收集调用必记账，
+        # 假教师固定上报 usage（prompt=11/次，reasoning=3/次）
+        u = c.get(f"{base}/api/usage").json()
+        sc = {s["scene"]: s for s in u["scenes"]}
+        assert sc.get("collect", {}).get("calls") == 3, sc
+        assert sc["collect"]["prompt_tokens"] == 33, sc
+        assert sc["collect"]["reasoning_tokens"] == 9, sc
+        ok("Token 用量计量：收集 3 次调用（prompt=33，思考=9）")
 
         recs = c.get(f"{base}/api/projects/{pid}/records",
                      params={"status": "completed"}).json()["records"]

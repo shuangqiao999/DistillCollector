@@ -148,15 +148,19 @@ async def score_items(
     timeout_s: float | None = None,
     publish=None,
     transport: httpx.BaseTransport | None = None,
+    on_usage=None,
 ) -> ScoreBatchResult:
     """并发批量评分（信号量限流）；逐条发进度事件，单条失败计入 failed。
 
     publish 回调收到 {"type":"progress","phase":"scoring","processed","total","failed"}。
+    on_usage：token 用量上报钩子（透传给客户端；调用方绑定场景与项目）。
     """
     result = ScoreBatchResult()
     if not items:
         return result
-    client = make_teacher_client(endpoint, model, api_key, timeout_s, transport)
+    client = make_teacher_client(
+        endpoint, model, api_key, timeout_s, transport, on_usage
+    )
     sem = asyncio.Semaphore(max(1, min(concurrency, 10)))
     lock = asyncio.Lock()
     done = 0

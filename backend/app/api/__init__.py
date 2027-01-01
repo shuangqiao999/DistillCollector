@@ -34,6 +34,7 @@ from .collect import CollectServiceError, router as collect_router
 from .exports import ExportServiceError, router as exports_router
 from .imports import ImportServiceError, router as imports_router
 from .qgen import QgenServiceError, router as qgen_router
+from .usage import router as usage_router
 
 logger = logging.getLogger("distill.api")
 
@@ -177,6 +178,7 @@ def create_app() -> FastAPI:
     app.include_router(collect_router)
     app.include_router(exports_router)
     app.include_router(qgen_router)
+    app.include_router(usage_router)
 
     @app.exception_handler(ImportServiceError)
     async def _import_error_handler(_request, exc: ImportServiceError):

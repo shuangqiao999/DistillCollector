@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
@@ -21,6 +21,10 @@ import httpx
 from ..config import config
 
 logger = logging.getLogger("distill.teacher")
+
+# 用量上报钩子：{"model", "prompt_tokens", "completion_tokens",
+# "total_tokens", "reasoning_tokens"}（服务未上报时 tokens 全 0，次数必记）
+UsageSink = Callable[[dict], None]
 
 
 def normalize_endpoint(endpoint: str) -> str:
@@ -68,6 +72,54 @@ def _cap(text: str | None, cap: int) -> str | None:
     return text[:cap]
 
 
+def _to_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_dict(model: str, prompt: int, completion: int, reasoning: int = 0) -> dict:
+    return {
+        "model": str(model or "")[:100],
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "reasoning_tokens": min(reasoning, completion),  # 输出子集，钳制防脏数据
+    }
+
+
+def extract_openai_usage(data: Any, model: str) -> dict:
+    """OpenAI 兼容响应 usage 提取（未上报 → tokens 全 0，调用次数必记）。
+
+    reasoning 取 completion_tokens_details.reasoning_tokens（OpenAI 约定，
+    输出 tokens 的子集）；total 缺失时以 prompt+completion 兜底。
+    """
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return _usage_dict(model, 0, 0)
+    prompt = _to_int(usage.get("prompt_tokens"))
+    completion = _to_int(usage.get("completion_tokens"))
+    total = _to_int(usage.get("total_tokens")) or prompt + completion
+    details = usage.get("completion_tokens_details")
+    reasoning = (
+        _to_int(details.get("reasoning_tokens")) if isinstance(details, dict) else 0
+    )
+    out = _usage_dict(model, prompt, completion, reasoning)
+    if total != prompt + completion:
+        out["total_tokens"] = total  # 服务端上报值优先（可能含缓存折抵等）
+    return out
+
+
+def extract_ollama_usage(data: Any, model: str) -> dict:
+    """Ollama 原生响应：prompt_eval_count / eval_count（无思考 tokens）。"""
+    if not isinstance(data, dict):
+        return _usage_dict(model, 0, 0)
+    prompt = _to_int(data.get("prompt_eval_count"))
+    completion = _to_int(data.get("eval_count"))
+    return _usage_dict(model, prompt, completion)
+
+
 class OpenAICompatClient:
     """OpenAI 兼容 /chat/completions 客户端。"""
 
@@ -78,6 +130,7 @@ class OpenAICompatClient:
         api_key: str | None = None,
         timeout_s: float | None = None,
         transport: httpx.BaseTransport | None = None,
+        on_usage: UsageSink | None = None,
     ) -> None:
         base = (endpoint or "").strip().rstrip("/")
         # 用户若直接给了完整 completions URL，回退到其目录
@@ -85,12 +138,22 @@ class OpenAICompatClient:
             base = base[: -len("/chat/completions")]
         self._model = model
         self._api_key = api_key
+        self._on_usage = on_usage
         self._cap = config.collect_raw_cap_chars
         self._client = httpx.AsyncClient(
             base_url=base,
             timeout=timeout_s or config.collect_request_timeout_s,
             transport=transport,
         )
+
+    def _report_usage(self, data: Any) -> None:
+        """用量上报（失败绝不影响主流程——计量是旁路）。"""
+        if self._on_usage is None:
+            return
+        try:
+            self._on_usage(extract_openai_usage(data, self._model))
+        except Exception:  # noqa: BLE001
+            logger.warning("token 用量记录失败", exc_info=True)
 
     async def complete(
         self, system: str | None, prompt: str
@@ -134,6 +197,7 @@ class OpenAICompatClient:
             ) from e
         if text is None:
             text = ""
+        self._report_usage(data)
         return str(text), _cap(json.dumps(data, ensure_ascii=False), self._cap)  # type: ignore[arg-type]
 
     async def aclose(self) -> None:
@@ -150,16 +214,27 @@ class OllamaClient:
         api_key: str | None = None,
         timeout_s: float | None = None,
         transport: httpx.BaseTransport | None = None,
+        on_usage: UsageSink | None = None,
     ) -> None:
         parsed = urlparse((endpoint or "").strip())
         origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme else (endpoint or "").strip().rstrip("/")
         self._model = model
+        self._on_usage = on_usage
         self._cap = config.collect_raw_cap_chars
         self._client = httpx.AsyncClient(
             base_url=origin,
             timeout=timeout_s or config.collect_request_timeout_s,
             transport=transport,
         )
+
+    def _report_usage(self, data: Any) -> None:
+        """用量上报（失败绝不影响主流程——计量是旁路）。"""
+        if self._on_usage is None:
+            return
+        try:
+            self._on_usage(extract_ollama_usage(data, self._model))
+        except Exception:  # noqa: BLE001
+            logger.warning("token 用量记录失败", exc_info=True)
 
     async def complete(
         self, system: str | None, prompt: str
@@ -195,6 +270,7 @@ class OllamaClient:
             raise TeacherAPIError("响应结构异常：缺少 message.content") from e
         if text is None:
             text = ""
+        self._report_usage(data)
         return str(text), _cap(json.dumps(data, ensure_ascii=False), self._cap)  # type: ignore[arg-type]
 
     async def aclose(self) -> None:
@@ -216,9 +292,14 @@ def make_teacher_client(
     api_key: str | None = None,
     timeout_s: float | None = None,
     transport: httpx.BaseTransport | None = None,
+    on_usage: UsageSink | None = None,
 ) -> OpenAICompatClient | OllamaClient:
-    """按端点形态选择客户端（审查报告 §2 决策：Ollama 原生 + OpenAI 兼容）。"""
+    """按端点形态选择客户端（审查报告 §2 决策：Ollama 原生 + OpenAI 兼容）。
+
+    on_usage：token 用量上报钩子（参照 Memora 计量设计）——每次成功调用
+    回调一次，服务未上报 usage 时 tokens 记 0、次数必记。
+    """
     endpoint = normalize_endpoint(endpoint)  # 审查第 2 轮 L4：构造期兜底
     if is_ollama_native(endpoint):
-        return OllamaClient(endpoint, model, api_key, timeout_s, transport)
-    return OpenAICompatClient(endpoint, model, api_key, timeout_s, transport)
+        return OllamaClient(endpoint, model, api_key, timeout_s, transport, on_usage)
+    return OpenAICompatClient(endpoint, model, api_key, timeout_s, transport, on_usage)

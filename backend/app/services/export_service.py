@@ -46,6 +46,7 @@ from ..models.tables import (
     RecordScore,
     utcnow,
 )
+from . import token_service
 
 logger = logging.getLogger("distill.export")
 
@@ -487,6 +488,7 @@ def apply_score_gate(
             concurrency=filters.judge_concurrency,
             publish=publish,
             transport=transport,
+            on_usage=token_service.make_recorder("judge", project_id),
         )
     )
     result.judged = len(batch.scores)

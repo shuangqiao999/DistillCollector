@@ -8,6 +8,7 @@ import CollectPage from "./pages/CollectPage";
 import ReviewPage from "./pages/ReviewPage";
 import ExportPage from "./pages/ExportPage";
 import SettingsPage from "./pages/SettingsPage";
+import UsagePage from "./pages/UsagePage";
 import { StatChip } from "./components";
 
 type PageKey =
@@ -16,6 +17,7 @@ type PageKey =
   | "collect"
   | "review"
   | "export"
+  | "usage"
   | "settings";
 
 // 导航结构对齐 Memora App.tsx：可收缩侧边栏 + emoji 图标 + 徽标
@@ -25,6 +27,7 @@ const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: "collect", label: "收集", icon: "⚡" },
   { key: "review", label: "复核", icon: "🔍" },
   { key: "export", label: "导出", icon: "📤" },
+  { key: "usage", label: "用量", icon: "📊" },
   { key: "settings", label: "设置", icon: "⚙️" },
 ];
 
@@ -224,6 +227,7 @@ export default function App() {
             onGoProjects={() => setPage("projects")}
           />
         )}
+        {page === "usage" && <UsagePage showToast={showToast} />}
         {page === "settings" && <SettingsPage showToast={showToast} />}
       </main>
 

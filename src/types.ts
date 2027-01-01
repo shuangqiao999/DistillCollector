@@ -337,3 +337,40 @@ export interface QgenJob {
   error: string | null;
   created_at: string | null;
 }
+
+// ── Token 用量统计（参照 Memora v0.14.0：append-only 计量 + 聚合视图）──
+
+export interface TokenUsageRow {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface TokenUsageScene extends TokenUsageRow {
+  scene: string; // collect / judge / qgen_plan / qgen_batch
+}
+
+export interface TokenUsageDay extends TokenUsageRow {
+  date: string; // YYYY-MM-DD
+}
+
+export interface TokenUsageRecent {
+  id: number;
+  project_id: number | null;
+  scene: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  reasoning_tokens: number;
+  created_at: string | null;
+}
+
+export interface TokenUsageSummary {
+  totals: TokenUsageRow;
+  scenes: TokenUsageScene[];
+  daily: TokenUsageDay[];
+  recent: TokenUsageRecent[];
+}

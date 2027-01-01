@@ -150,3 +150,29 @@ class ExportJob(SQLModel, table=True):
     manifest_path: str | None = None
     status: str = "running"  # running/completed/failed
     created_at: datetime = Field(default_factory=utcnow)
+
+
+class TokenUsage(SQLModel, table=True):
+    """Token 用量统计 — append-only，每次模型调用一行（参照 Memora v0.14.0）。
+
+    记录每次教师/裁判/出题调用的真实消耗（场景、项目、模型、输入/输出/
+    合计/思考 tokens），供前端「用量」页展示。「思考」为模型服务返回的
+    推理 token 部分（completion_tokens_details.reasoning_tokens，OpenAI
+    约定，输出 tokens 的子集）。
+
+    纯本机计量元数据，不含题目/回答内容；服务未上报 usage 时调用次数
+    必记、tokens 记 0。随项目删除一并清理（外键 project.id 可空）。
+    新表由 create_all 自动建（旧库升级无需迁移）。
+    """
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: int | None = Field(
+        default=None, foreign_key="project.id", index=True
+    )
+    scene: str = Field(index=True)  # collect/judge/qgen_plan/qgen_batch
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    reasoning_tokens: int = 0  # 输出 tokens 的子集（服务未返回则 0）
+    created_at: datetime = Field(default_factory=utcnow, index=True)

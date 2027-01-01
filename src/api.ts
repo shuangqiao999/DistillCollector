@@ -27,6 +27,7 @@ import type {
   SystemInfo,
   TeacherSettings,
   TeacherSettingsInput,
+  TokenUsageSummary,
 } from "./types";
 
 export type SSEHandler = (type: string, data: ProgressEvent) => void;
@@ -362,6 +363,10 @@ export const api = {
     }),
   downloadQgenCsv: (jobId: number) =>
     api.download(`/qgen/${jobId}/files/questions.csv`, `questions_job${jobId}.csv`),
+
+  // Token 用量统计（参照 Memora v0.14.0：总计/按场景/按天/最近明细）
+  tokenUsage: (days = 30) =>
+    req<TokenUsageSummary>(`/usage?days=${days}`),
 
   download,
 };

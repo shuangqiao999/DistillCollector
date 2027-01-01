@@ -43,6 +43,7 @@ from ..infra.db import get_engine
 from ..infra.tasks import runner
 from ..models.tables import Project, PromptRecord, QgenJob
 from . import import_service
+from . import token_service
 
 logger = logging.getLogger("distill.qgen")
 
@@ -146,7 +147,14 @@ def parse_request(project_id: int, request_text: str, transport=None) -> dict:
         api_key = secrets.get_api_key(project_id) or secrets.get_global_api_key() or ""
 
     async def _call() -> str:
-        client = make_teacher_client(endpoint, model, api_key or None, None, transport)
+        client = make_teacher_client(
+            endpoint,
+            model,
+            api_key or None,
+            None,
+            transport,
+            on_usage=token_service.make_recorder("qgen_plan", project_id),
+        )
         try:
             out, _ = await client.complete(
                 PLAN_SYSTEM, PLAN_PROMPT_TEMPLATE.format(request=text)
@@ -385,7 +393,14 @@ def run_qgen(
     samples: list[str] = []  # 批间防重复样例（最近 N 条）
 
     async def main() -> None:
-        client = make_teacher_client(endpoint, model, api_key or None, None, transport)
+        client = make_teacher_client(
+            endpoint,
+            model,
+            api_key or None,
+            None,
+            transport,
+            on_usage=token_service.make_recorder("qgen_batch", project_id),
+        )
         sem = asyncio.Semaphore(max(1, min(concurrency, 4)))
         f = open(csv_path, "w", encoding="utf-8-sig", newline="")
         w = csv_mod.writer(f)

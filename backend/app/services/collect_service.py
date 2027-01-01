@@ -26,6 +26,7 @@ from ..infra import secrets
 from ..infra.db import get_engine
 from ..infra.tasks import runner
 from ..models.tables import CollectionAttempt, Project, PromptRecord, utcnow
+from . import token_service
 from .export_service import get_review
 
 logger = logging.getLogger("distill.collect")
@@ -125,6 +126,7 @@ async def _run_collection(
                 api_key,
                 opts.timeout_s,
                 transport,
+                on_usage=token_service.make_recorder("collect", project_id),
             )
             rows = session.exec(
                 select(

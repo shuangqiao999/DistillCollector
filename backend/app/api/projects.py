@@ -24,6 +24,7 @@ from ..models.tables import (
     Project,
     PromptRecord,
     QgenJob,
+    TokenUsage,
     utcnow,
 )
 
@@ -208,6 +209,12 @@ def delete_project(project_id: int, session: Session = Depends(get_session)) -> 
     ).one()
     session.exec(sa_delete(QgenJob).where(QgenJob.project_id == project_id))
 
+    # token 用量计量行（同项目清理；全局统计随之少掉该项目贡献）
+    tokens_deleted = session.exec(
+        select(func.count()).select_from(TokenUsage).where(TokenUsage.project_id == project_id)
+    ).one()
+    session.exec(sa_delete(TokenUsage).where(TokenUsage.project_id == project_id))
+
     # 文件清理（审查第 2 轮 L7）：原实现对 output_path（目录）用 Path.unlink
     # 抛 IsADirectoryError 被吞 → 导出 JSONL 全部残留；preview sidecar 也
     # 从不清理。改为目录级 rmtree：uploads/{pid}（留存文件/预览/错误报告）、
@@ -230,5 +237,6 @@ def delete_project(project_id: int, session: Session = Depends(get_session)) -> 
             "batches": batches_deleted,
             "exports": exports_deleted,
             "qgen": qgen_deleted,
+            "tokens": tokens_deleted,
         },
     }
